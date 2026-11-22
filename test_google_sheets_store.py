@@ -2,7 +2,7 @@ import unittest
 from datetime import date
 from unittest.mock import patch
 
-from ledger_store import Account, Order
+from ledger_store import Account, NextDayTodo, Order
 from performance import CorporateAction, DailyEquity, Fill
 from google_sheets_store import (
     GoogleSheetsLedgerStore,
@@ -43,10 +43,15 @@ class _FakeWorksheet:
         return []
 
     def update(self, range_name, values, value_input_option=None):
+        """跟真實gspread一樣：`values`可以是多列，從`range_name`那一列開始
+        往下依序覆寫/補齊（程式碼裡`replace_next_day_todos()`一次傳表頭+
+        所有資料列進來，不是只有一列）。"""
         row_number = int(range_name[1:])  # "A5" -> 5（這裡只用A欄當起點，跟程式碼一致）
-        while len(self.rows) < row_number:
+        needed = row_number - 1 + len(values)
+        while len(self.rows) < needed:
             self.rows.append([])
-        self.rows[row_number - 1] = list(values[0])
+        for offset, row in enumerate(values):
+            self.rows[row_number - 1 + offset] = list(row)
 
     def get_all_records(self):
         if not self.rows:
@@ -62,6 +67,11 @@ class _FakeWorksheet:
         self.append_rows_calls += 1
         for values in values_list:
             self.rows.append(list(values))
+
+    def clear(self):
+        """跟真實gspread一樣：清空整張工作表所有已填值的cell，包含表頭——
+        呼叫端(replace_next_day_todos())清空後會自己整批重寫表頭+資料列。"""
+        self.rows = []
 
 
 class _FakeSpreadsheet:
@@ -354,6 +364,25 @@ class TestDailyEquityCrud(_GoogleSheetsStoreTestCase):
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0].total_equity, 1_020_000.0)
 
+    def test_round_trips_candidate_slot_fields(self):
+        store = self._make_store()
+        record = DailyEquity(account_id="v1", equity_date=date(2026, 11, 20), cash=100_000.0,
+                              positions_value=900_000.0, total_equity=1_000_000.0, cumulative_pnl=0.0,
+                              candidate_count=12, avail_slots=3, entered_count=2)
+        store.add_daily_equity(record)
+        [found] = store.list_daily_equity()
+        self.assertEqual(found.candidate_count, 12)
+        self.assertEqual(found.avail_slots, 3)
+        self.assertEqual(found.entered_count, 2)
+
+    def test_candidate_slot_fields_default_to_none(self):
+        store = self._make_store()
+        store.add_daily_equity(self._record())
+        [found] = store.list_daily_equity()
+        self.assertIsNone(found.candidate_count)
+        self.assertIsNone(found.avail_slots)
+        self.assertIsNone(found.entered_count)
+
 
 class TestCorporateActionsCrud(_GoogleSheetsStoreTestCase):
     def _action(self, account_id="v1", code="2330"):
@@ -397,6 +426,43 @@ class TestCorporateActionsCrud(_GoogleSheetsStoreTestCase):
         store.add_corporate_action(self._action())
         [pos] = store.list_positions()
         self.assertEqual(pos.shares, 1100)
+
+
+class TestNextDayTodosCrud(_GoogleSheetsStoreTestCase):
+    def _todo(self, account_id="v1", code="2330"):
+        return NextDayTodo(account_id=account_id, code=code, side="買", planned_amount=100_000.0,
+                            trigger_rule="日+週同步買進", generated_date=date(2026, 11, 20))
+
+    def test_replace_sets_new_list(self):
+        store = self._make_store()
+        store.replace_next_day_todos("v1", [self._todo()])
+        todos = store.list_next_day_todos()
+        self.assertEqual(len(todos), 1)
+        self.assertEqual(todos[0].code, "2330")
+        self.assertEqual(todos[0].planned_amount, 100_000.0)
+        self.assertEqual(todos[0].generated_date, date(2026, 11, 20))
+
+    def test_replace_overwrites_not_appends(self):
+        store = self._make_store()
+        store.replace_next_day_todos("v1", [self._todo(code="2330")])
+        store.replace_next_day_todos("v1", [self._todo(code="2454")])
+        todos = store.list_next_day_todos("v1")
+        self.assertEqual([t.code for t in todos], ["2454"])
+
+    def test_replace_does_not_touch_other_accounts(self):
+        store = self._make_store()
+        store.replace_next_day_todos("v1", [self._todo(account_id="v1", code="2330")])
+        store.replace_next_day_todos("v2", [self._todo(account_id="v2", code="2454")])
+        store.replace_next_day_todos("v1", [self._todo(account_id="v1", code="2408")])
+        self.assertEqual([t.code for t in store.list_next_day_todos("v1")], ["2408"])
+        self.assertEqual([t.code for t in store.list_next_day_todos("v2")], ["2454"])
+
+    def test_values_sent_to_sheet_are_all_strings(self):
+        store = self._make_store()
+        store.replace_next_day_todos("v1", [self._todo()])
+        worksheet = store._spreadsheet.worksheet("next_day_todos")
+        for value in worksheet.rows[1]:
+            self.assertIsInstance(value, str)
 
 
 class TestReadCache(_GoogleSheetsStoreTestCase):

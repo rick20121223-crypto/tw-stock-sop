@@ -6,7 +6,9 @@ from unittest.mock import patch
 
 from dataclasses import fields
 
-from ledger_store import _ACCOUNT_DEFAULTS, Account, CSVLedgerStore, Order, get_ledger_store, require_pin
+from ledger_store import (
+    _ACCOUNT_DEFAULTS, Account, CSVLedgerStore, NextDayTodo, Order, get_ledger_store, require_pin,
+)
 from performance import CorporateAction, DailyEquity, Fill
 
 
@@ -217,6 +219,64 @@ class TestCSVLedgerStore(unittest.TestCase):
         self.store.add_corporate_action(self._corporate_action())
         [pos] = self.store.list_positions()
         self.assertEqual(pos.shares, 1100)
+
+    def test_fill_round_trips_next_day_open_price(self):
+        self.store.add_fill(self._fill())  # 預設next_day_open_price=None
+        self.assertIsNone(self.store.list_fills()[0].next_day_open_price)
+
+        f = Fill(account_id="v2", code="2454", side="買", price=100.0, shares=1000,
+                  fill_date=date(2026, 11, 10), fee=142.0, next_day_open_price=101.5)
+        self.store.add_fill(f)
+        [found] = [x for x in self.store.list_fills() if x.code == "2454"]
+        self.assertEqual(found.next_day_open_price, 101.5)
+
+    def _next_day_todo(self, account_id="v1", code="2330", side="買"):
+        return NextDayTodo(account_id=account_id, code=code, side=side, planned_amount=100_000.0,
+                            trigger_rule="日+週同步買進", generated_date=date(2026, 11, 20))
+
+    def test_replace_next_day_todos_sets_new_list(self):
+        self.store.replace_next_day_todos("v1", [self._next_day_todo()])
+        todos = self.store.list_next_day_todos()
+        self.assertEqual(len(todos), 1)
+        self.assertEqual(todos[0].code, "2330")
+        self.assertEqual(todos[0].planned_amount, 100_000.0)
+        self.assertEqual(todos[0].trigger_rule, "日+週同步買進")
+        self.assertEqual(todos[0].generated_date, date(2026, 11, 20))
+        self.assertIsNotNone(todos[0].created_at)
+
+    def test_replace_next_day_todos_overwrites_not_appends(self):
+        self.store.replace_next_day_todos("v1", [self._next_day_todo(code="2330")])
+        self.store.replace_next_day_todos("v1", [self._next_day_todo(code="2454")])
+        todos = self.store.list_next_day_todos("v1")
+        self.assertEqual([t.code for t in todos], ["2454"])
+
+    def test_replace_next_day_todos_does_not_touch_other_accounts(self):
+        self.store.replace_next_day_todos("v1", [self._next_day_todo(account_id="v1", code="2330")])
+        self.store.replace_next_day_todos("v2", [self._next_day_todo(account_id="v2", code="2454")])
+        self.store.replace_next_day_todos("v1", [self._next_day_todo(account_id="v1", code="2408")])
+        self.assertEqual([t.code for t in self.store.list_next_day_todos("v1")], ["2408"])
+        self.assertEqual([t.code for t in self.store.list_next_day_todos("v2")], ["2454"])
+
+    def test_daily_equity_round_trips_candidate_slot_fields(self):
+        self.store.add_daily_equity(DailyEquity(
+            account_id="v1", equity_date=date(2026, 11, 20), cash=100_000.0,
+            positions_value=900_000.0, total_equity=1_000_000.0, cumulative_pnl=0.0,
+            candidate_count=12, avail_slots=3, entered_count=2,
+        ))
+        [record] = self.store.list_daily_equity()
+        self.assertEqual(record.candidate_count, 12)
+        self.assertEqual(record.avail_slots, 3)
+        self.assertEqual(record.entered_count, 2)
+
+    def test_daily_equity_candidate_fields_default_to_none(self):
+        self.store.add_daily_equity(DailyEquity(
+            account_id="v1", equity_date=date(2026, 11, 20), cash=100_000.0,
+            positions_value=900_000.0, total_equity=1_000_000.0, cumulative_pnl=0.0,
+        ))
+        [record] = self.store.list_daily_equity()
+        self.assertIsNone(record.candidate_count)
+        self.assertIsNone(record.avail_slots)
+        self.assertIsNone(record.entered_count)
 
 
 class TestAccountDefaultsSingleSource(unittest.TestCase):

@@ -1,0 +1,23 @@
+# 紙上交易帳本「執行層」設定（成交價規則、零股/整張處理）。手續費率/
+# 證交稅率不重複放在這裡——單一來源在 trading_costs.yaml，這份檔案只放
+# trading_costs.yaml沒有涵蓋的執行細節。
+
+fill_price:
+  mode: after_hours_fixed_price
+  # after_hours_fixed_price（預設）：模擬台股「盤後定價交易」——訊號當天
+  #   13:30收盤、收盤價已確定後，14:00-14:30這個時間窗用當天收盤價下單，
+  #   不是前視偏誤（下單時收盤價已經是過去發生的事實）。對應
+  #   fill_rules.after_hours_fixed_price()。
+  # next_day_open（備用，未預設採用）：訊號次日開盤價成交，避免同一天先
+  #   看收盤資料又用同一天價格下單的前視偏誤。對應
+  #   fill_rules.default_defer_to_next_day()，程式碼完整保留，只是目前
+  #   resolve_fill()預設呼叫的是上面那個。
+
+lot_handling:
+  mode: odd_lot
+  # odd_lot（預設，2026-11-22跟使用者確認）：算出來的股數不是1000的倍數
+  #   時，直接用零股成交湊到那個股數，確保每筆候選都能進場，不因為差一點
+  #   不到一張就跳過。
+  # skip（備用）：算出來的股數捨去到最近的1000倍數，捨去後為0（連一張都
+  #   買不起）就整筆跳過，不開零股倉位。
+  # 對應position_sizing.calc_position_size()的lot_mode參數。

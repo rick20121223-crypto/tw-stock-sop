@@ -5,12 +5,15 @@
 改用私有GitHub repo，只要新增一個同樣實作LedgerStore介面的類別，
 pages/5_交易日誌.py、pages/6_績效統計.py完全不用改。
 
-accounts/orders/fills/daily_equity/corporate_actions各自是獨立讀寫的表；
-positions不是獨立儲存的表，是呼叫performance.compute_positions()對fills
-（套用corporate_actions的股票股利調整）算出來的派生快照（list_positions()
-只是方便呼叫的包裝，不接受直接寫入）。daily_equity/corporate_actions這個
-月不會自動寫入（那是第3個月自動引擎的工作），add_daily_equity()/
-add_corporate_action()給你手動呼叫驗證流程。
+accounts/orders/fills/daily_equity/corporate_actions/next_day_todos各自是
+獨立讀寫的表；positions不是獨立儲存的表，是呼叫performance.
+compute_positions()對fills（套用corporate_actions的股票股利調整）算出來
+的派生快照（list_positions()只是方便呼叫的包裝，不接受直接寫入）。
+daily_equity/corporate_actions/next_day_todos這個月不會自動寫入（那是
+第3個月自動引擎的工作），add_daily_equity()/add_corporate_action()/
+replace_next_day_todos()給你手動呼叫驗證流程。next_day_todos跟其他表
+不同的地方：它不是累積的歷史紀錄，是「現在看到的下一個交易日待辦」
+快照，每次重算都整批取代（見replace_next_day_todos()），不是append。
 
 【欄位順序規則】這裡的Account/Order與performance.py的Fill/DailyEquity/
 CorporateAction這幾個dataclass，之後要新增欄位時**一律加在最後面**，不要
@@ -75,6 +78,24 @@ class Order:
     created_at: Optional[datetime] = None
     universe_version: str = ""  # 產生這張委託當時使用的股票池版本（見trading_rules.yaml的stock_pool.version_tag）
     defer_reason: str = ""  # status為deferred/cancelled時，記錄是哪種原因(見fill_rules.FillOutcome.defer_reason，例如"跌停"/"處置或暫停交易或下市")。放最後面是遵守模組docstring的欄位順序規則
+
+
+@dataclass
+class NextDayTodo:
+    """「下一個交易日待辦」——不是逐筆累積的歷史紀錄，是「現在看到的、
+    下一個交易日該做什麼」這個當下快照：每次重算(例如每天收盤後)都用
+    `replace_next_day_todos()`整批取代掉某帳戶舊的待辦，不是append。
+    `generated_date`是產生這筆待辦當天(=訊號日)，不是「下一個交易日」
+    本身的日期——下一個交易日是哪天由呼叫端自己從交易日曆推，這裡不存，
+    避免遇到連假/補班日時這個欄位反而算錯、誤導使用者。"""
+    account_id: str
+    code: str
+    side: str  # "買" 或 "賣"
+    planned_amount: float  # 預計金額(股數*參考價格的概算，不是精確下單金額)
+    trigger_rule: str  # 觸發這筆待辦的規則說明(例如Order.entry_reason/entry_reason_detail的文字快照)
+    generated_date: Optional[date] = None
+    id: str = ""
+    created_at: Optional[datetime] = None
 
 
 def get_secret(key: str) -> str:
@@ -212,6 +233,7 @@ def _fill_to_row(f: Fill) -> dict:
     row["fill_date"] = f.fill_date.isoformat()
     row["created_at"] = f.created_at.isoformat() if f.created_at else ""
     row["planned_stop_loss"] = "" if f.planned_stop_loss is None else f.planned_stop_loss
+    row["next_day_open_price"] = "" if f.next_day_open_price is None else f.next_day_open_price
     return row
 
 
@@ -235,6 +257,7 @@ def _row_to_fill(row: dict) -> Fill:
         created_at=datetime.fromisoformat(_s(row["created_at"])) if row.get("created_at") else None,
         is_disposition=_s(row.get("is_disposition")) in ("True", "true", "1"),
         slippage_amount=float(row["slippage_amount"]) if row.get("slippage_amount") else 0.0,
+        next_day_open_price=float(row["next_day_open_price"]) if row.get("next_day_open_price") else None,
     )
 
 
@@ -247,6 +270,9 @@ _DAILY_EQUITY_FIELDS = [f.name for f in fields(DailyEquity)]
 def _daily_equity_to_row(d: DailyEquity) -> dict:
     row = asdict(d)
     row["equity_date"] = d.equity_date.isoformat()
+    row["candidate_count"] = "" if d.candidate_count is None else d.candidate_count
+    row["avail_slots"] = "" if d.avail_slots is None else d.avail_slots
+    row["entered_count"] = "" if d.entered_count is None else d.entered_count
     return row
 
 
@@ -258,6 +284,9 @@ def _row_to_daily_equity(row: dict) -> DailyEquity:
         positions_value=float(row["positions_value"]),
         total_equity=float(row["total_equity"]),
         cumulative_pnl=float(row["cumulative_pnl"]),
+        candidate_count=int(row["candidate_count"]) if row.get("candidate_count") not in (None, "") else None,
+        avail_slots=int(row["avail_slots"]) if row.get("avail_slots") not in (None, "") else None,
+        entered_count=int(row["entered_count"]) if row.get("entered_count") not in (None, "") else None,
     )
 
 
@@ -284,6 +313,32 @@ def _row_to_corporate_action(row: dict) -> CorporateAction:
         cash_per_share=float(row["cash_per_share"]) if row.get("cash_per_share") else 0.0,
         stock_dividend_ratio=float(row["stock_dividend_ratio"]) if row.get("stock_dividend_ratio") else 0.0,
         source=_s(row.get("source", "system")),
+        created_at=datetime.fromisoformat(_s(row["created_at"])) if row.get("created_at") else None,
+    )
+
+
+# ------------------------------------------------------------------
+# next_day_todos
+# ------------------------------------------------------------------
+_NEXT_DAY_TODO_FIELDS = [f.name for f in fields(NextDayTodo)]
+
+
+def _next_day_todo_to_row(t: NextDayTodo) -> dict:
+    row = asdict(t)
+    row["generated_date"] = t.generated_date.isoformat() if t.generated_date else ""
+    row["created_at"] = t.created_at.isoformat() if t.created_at else ""
+    return row
+
+
+def _row_to_next_day_todo(row: dict) -> NextDayTodo:
+    return NextDayTodo(
+        id=_s(row["id"]),
+        account_id=_s(row["account_id"]),
+        code=_s(row["code"]),
+        side=_s(row["side"]),
+        planned_amount=float(row["planned_amount"]) if row.get("planned_amount") else 0.0,
+        trigger_rule=_s(row.get("trigger_rule", "")),
+        generated_date=date.fromisoformat(_s(row["generated_date"])) if row.get("generated_date") else None,
         created_at=datetime.fromisoformat(_s(row["created_at"])) if row.get("created_at") else None,
     )
 
@@ -322,6 +377,16 @@ class LedgerStore(ABC):
     @abstractmethod
     def add_corporate_action(self, action: CorporateAction) -> str: ...
 
+    @abstractmethod
+    def list_next_day_todos(self, account_id: Optional[str] = None) -> List[NextDayTodo]: ...
+
+    @abstractmethod
+    def replace_next_day_todos(self, account_id: str, todos: List[NextDayTodo]) -> None:
+        """整批取代掉`account_id`這個帳戶現有的待辦，換成`todos`（其他
+        帳戶的待辦不受影響）。不是append——每次重算都是全新的「下一個
+        交易日該做什麼」快照，舊的那份已經過期。"""
+        ...
+
     def list_positions(self, account_id: Optional[str] = None) -> List[Position]:
         """派生快照，不是獨立儲存——直接對fills跑compute_positions()，順便
         套用已登記的股票股利調整（corporate_actions）。"""
@@ -339,6 +404,7 @@ class CSVLedgerStore(LedgerStore):
         self.fills_path = data_dir / "fills.csv"
         self.daily_equity_path = data_dir / "daily_equity.csv"
         self.corporate_actions_path = data_dir / "corporate_actions.csv"
+        self.next_day_todos_path = data_dir / "next_day_todos.csv"
 
     # accounts ------------------------------------------------------
     def list_accounts(self) -> List[Account]:
@@ -445,6 +511,23 @@ class CSVLedgerStore(LedgerStore):
         _write_csv(self.corporate_actions_path, _CORPORATE_ACTION_FIELDS,
                     [_corporate_action_to_row(a) for a in actions])
         return action.id
+
+    # next_day_todos ----------------------------------------------------
+    def list_next_day_todos(self, account_id: Optional[str] = None) -> List[NextDayTodo]:
+        todos = [_row_to_next_day_todo(r) for r in _read_csv(self.next_day_todos_path)]
+        if account_id is not None:
+            todos = [t for t in todos if t.account_id == account_id]
+        return todos
+
+    def replace_next_day_todos(self, account_id: str, todos: List[NextDayTodo]) -> None:
+        existing = [_row_to_next_day_todo(r) for r in _read_csv(self.next_day_todos_path)]
+        kept = [t for t in existing if t.account_id != account_id]
+        for t in todos:
+            if not t.id:
+                t.id = str(uuid4())
+            t.created_at = t.created_at or datetime.now()
+        _write_csv(self.next_day_todos_path, _NEXT_DAY_TODO_FIELDS,
+                    [_next_day_todo_to_row(t) for t in kept + todos])
 
 
 def get_ledger_store() -> LedgerStore:

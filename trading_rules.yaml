@@ -32,7 +32,7 @@ eligibility:
   new_listing_min_trading_days: 60  # 上市未滿此交易日數視為新股（用日曆天數近似，非精確交易日曆）
 
 fill_defer:
-  buy_max_defer_days: 3       # 漲停鎖死，買單最多順延幾個交易日（不含訊號當天），超過就取消
+  buy_max_defer_days: 3       # 漲停鎖死，買單最多順延幾個交易日（盤後定價策略下含訊號當天起算的第1次嘗試），超過就取消
   sell_max_defer_days: null   # 跌停鎖死，賣單不設上限，順延到賣出為止
 
 priority:

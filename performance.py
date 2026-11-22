@@ -15,6 +15,7 @@
   也不需要知道`is_etf`/`is_day_trade`這兩個只在成交當下才需要的屬性。
 """
 
+import dataclasses
 import math
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -25,6 +26,7 @@ import yaml
 
 _COSTS_PATH = Path(__file__).with_name("trading_costs.yaml")
 _RULES_PATH = Path(__file__).with_name("trading_rules.yaml")
+_PAPER_TRADING_PATH = Path(__file__).with_name("paper_trading.yaml")
 
 
 def _load_costs() -> Dict:
@@ -37,8 +39,17 @@ def _load_trading_rules() -> Dict:
         return yaml.safe_load(f)
 
 
+def _load_paper_trading() -> Dict:
+    with open(_PAPER_TRADING_PATH, "r", encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
 COSTS = _load_costs()
 TRADING_RULES = _load_trading_rules()
+# 執行層設定（成交價規則fill_price.mode、零股/整張處理lot_handling.mode），
+# 見paper_trading.yaml。跟COSTS/TRADING_RULES同一套載入模式，呼叫端
+# （fill_rules/position_sizing的呼叫處）統一從這裡讀，不要各自寫死預設值。
+PAPER_TRADING = _load_paper_trading()
 
 
 def calc_fee(price: float, shares: int, costs: Dict = COSTS) -> float:
@@ -111,7 +122,8 @@ class Fill:
     created_at: Optional[datetime] = None
     universe_version: str = ""  # 建立這筆成交當時使用的股票池版本（見trading_rules.yaml的stock_pool.version_tag）
     is_disposition: bool = False  # 成交當時是否為處置股（複查後新規則：處置股可買進，但要標記）
-    slippage_amount: float = 0.0  # 這筆成交已經套用的滑價總金額（見apply_slippage()），0=沒有滑價。放最後面是遵守ledger_store.py docstring的欄位順序規則
+    slippage_amount: float = 0.0  # 這筆成交已經套用的滑價總金額（見apply_slippage()），0=沒有滑價
+    next_day_open_price: Optional[float] = None  # 這筆訊號次日的開盤價，只用於敏感度對照（見apply_next_day_open_price()），不影響主帳本的price/損益。None=還沒補登或查無資料。放最後面是遵守ledger_store.py docstring的欄位順序規則
 
 
 @dataclass
@@ -229,6 +241,23 @@ def _group_by_account_code(fills: List[Fill]) -> Dict[Tuple[str, str], List[Fill
     for f in fills:
         by_key.setdefault((f.account_id, f.code), []).append(f)
     return by_key
+
+
+def apply_next_day_open_price(fills: List[Fill]) -> List[Fill]:
+    """敏感度對照用：回傳一份新的fills清單，把每筆的`price`換成那筆
+    `next_day_open_price`（沒有記錄到的——None——維持原price不變，不是
+    當作0）。只換`price`，`fee`/`tax`仍是原始值不重算——手續費/證交稅
+    對總損益的影響遠小於進出場價格本身，這裡只想看「如果真的是用次日
+    開盤價成交，報酬會差多少」，不是重跑一次完整的成本模型。呼叫端拿
+    這份清單另外跑一次`match_fifo()`/`compute_stats()`，跟用原始fills跑
+    出來的主帳本結果並列比較，不會互相覆寫。"""
+    adjusted = []
+    for f in fills:
+        if f.next_day_open_price is None:
+            adjusted.append(f)
+            continue
+        adjusted.append(dataclasses.replace(f, price=f.next_day_open_price))
+    return adjusted
 
 
 def match_fifo(fills: List[Fill]) -> List[ClosedTrade]:
@@ -533,6 +562,9 @@ class DailyEquity:
     positions_value: float
     total_equity: float
     cumulative_pnl: float
+    candidate_count: Optional[int] = None  # 當天符合進場條件的候選檔數（不分新舊持有），None=沒記錄
+    avail_slots: Optional[int] = None  # 當天開盤時持股檔數上限扣掉既有持倉後剩餘的可用名額，None=沒記錄
+    entered_count: Optional[int] = None  # 當天實際新進場（開新倉）檔數，不含加碼既有持倉，None=沒記錄
 
 
 # compute_daily_equity() 的 price_lookup(code, date) -> Optional[float]（當天

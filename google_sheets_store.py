@@ -33,19 +33,23 @@ from ledger_store import (
     _CORPORATE_ACTION_FIELDS,
     _DAILY_EQUITY_FIELDS,
     _FILL_FIELDS,
+    _NEXT_DAY_TODO_FIELDS,
     _ORDER_FIELDS,
     Account,
     LedgerStore,
+    NextDayTodo,
     Order,
     _account_to_row,
     _corporate_action_to_row,
     _daily_equity_to_row,
     _fill_to_row,
+    _next_day_todo_to_row,
     _order_to_row,
     _row_to_account,
     _row_to_corporate_action,
     _row_to_daily_equity,
     _row_to_fill,
+    _row_to_next_day_todo,
     _row_to_order,
     get_secret,
 )
@@ -406,3 +410,29 @@ class GoogleSheetsLedgerStore(LedgerStore):
         )
         self._invalidate("corporate_actions")
         return action.id
+
+    # next_day_todos ------------------------------------------------------
+    def list_next_day_todos(self, account_id: Optional[str] = None) -> List[NextDayTodo]:
+        todos = [_row_to_next_day_todo(r) for r in self._read_rows("next_day_todos", _NEXT_DAY_TODO_FIELDS)]
+        if account_id is not None:
+            todos = [t for t in todos if t.account_id == account_id]
+        return todos
+
+    def replace_next_day_todos(self, account_id: str, todos: List[NextDayTodo]) -> None:
+        """整批覆寫：先清空整張工作表（含表頭），保留其他帳戶的既有待辦，
+        再把這個帳戶的新待辦接在後面一次寫回去——跟CSVLedgerStore的
+        「讀全部、濾掉這個帳戶、接上新的、整個重寫」是同一套邏輯，只是
+        Sheets沒有「只刪特定列」的簡單操作，改用clear()+整批update()。"""
+        worksheet = self._worksheet("next_day_todos", _NEXT_DAY_TODO_FIELDS)
+        kept = [t for t in self.list_next_day_todos() if t.account_id != account_id]
+        for t in todos:
+            if not t.id:
+                t.id = str(uuid4())
+            t.created_at = t.created_at or datetime.now()
+        all_rows = [_to_sheet_row(_next_day_todo_to_row(t), _NEXT_DAY_TODO_FIELDS) for t in kept + todos]
+        self._retry(worksheet.clear, LedgerWriteError, "清空下一交易日待辦")
+        self._retry(
+            lambda: worksheet.update("A1", [_NEXT_DAY_TODO_FIELDS] + all_rows, value_input_option="RAW"),
+            LedgerWriteError, "寫入下一交易日待辦",
+        )
+        self._invalidate("next_day_todos")

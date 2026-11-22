@@ -8,6 +8,7 @@ from performance import (
     Fill,
     PerformanceStats,
     Position,
+    apply_next_day_open_price,
     apply_slippage,
     calc_fee,
     calc_sell_tax,
@@ -145,6 +146,42 @@ class TestSlippage(unittest.TestCase):
         price, amount = apply_slippage(100.0, 1000, "賣", costs=_costs(slippage_pct=0.002))
         self.assertEqual(price, 99.8)
         self.assertEqual(amount, 200.0)
+
+
+class TestApplyNextDayOpenPrice(unittest.TestCase):
+    def test_swaps_price_when_next_day_open_price_present(self):
+        f = Fill(id="b1", account_id="v1", code="2330", side="買", price=100.0, shares=1000,
+                  fill_date=date(2026, 1, 5), fee=142.0, next_day_open_price=102.0)
+        [adjusted] = apply_next_day_open_price([f])
+        self.assertEqual(adjusted.price, 102.0)
+        self.assertEqual(adjusted.fee, 142.0)  # 手續費不重算
+        self.assertEqual(adjusted.id, "b1")
+
+    def test_keeps_original_price_when_next_day_open_price_missing(self):
+        f = Fill(id="b1", account_id="v1", code="2330", side="買", price=100.0, shares=1000,
+                  fill_date=date(2026, 1, 5), fee=142.0)
+        [adjusted] = apply_next_day_open_price([f])
+        self.assertEqual(adjusted.price, 100.0)
+
+    def test_does_not_mutate_original_fill(self):
+        f = Fill(id="b1", account_id="v1", code="2330", side="買", price=100.0, shares=1000,
+                  fill_date=date(2026, 1, 5), fee=142.0, next_day_open_price=102.0)
+        apply_next_day_open_price([f])
+        self.assertEqual(f.price, 100.0)
+
+    def test_sensitivity_pnl_differs_from_main_ledger(self):
+        costs = _costs()
+        buy = Fill(id="b1", account_id="v1", code="2330", side="買", price=101, shares=1000,
+                   fill_date=date(2026, 1, 5), fee=calc_fee(101, 1000, costs),
+                   planned_stop_loss=95, next_day_open_price=103.0)
+        sell = Fill(id="s1", account_id="v1", code="2330", side="賣", price=110, shares=1000,
+                    fill_date=date(2026, 1, 20), fee=calc_fee(110, 1000, costs),
+                    tax=calc_sell_tax(110, 1000, is_etf=False, is_day_trade=False, costs=costs))
+        [main_trade] = match_fifo([buy, sell])
+        [sensitivity_trade] = match_fifo(apply_next_day_open_price([buy, sell]))
+        self.assertNotEqual(main_trade.net_pnl, sensitivity_trade.net_pnl)
+        # 進場價從101變103，同樣賣110，損益應該變少
+        self.assertLess(sensitivity_trade.net_pnl, main_trade.net_pnl)
 
 
 class TestMatchFifo(unittest.TestCase):

@@ -86,6 +86,40 @@ class TestCalcPositionSize(unittest.TestCase):
         self.assertEqual(result.binding_constraint, "cash")
         self.assertEqual(result.shares, 0)
 
+    def test_odd_lot_mode_keeps_non_round_lot_shares_by_default(self):
+        """lot_mode預設"odd_lot"，算出來不是1000倍數的股數原樣核准
+        （零股成交），跟現有行為一致，不用額外傳lot_mode。"""
+        account = _FakeAccount()
+        result = calc_position_size(
+            equity=1_000_000.0, entry_price=100.0, stop_loss=95.0,
+            cash_available=150_000.0, current_holdings_count=0, account=account,
+        )
+        # cash: floor(150000/100) = 1500，不是1000的倍數
+        self.assertTrue(result.approved)
+        self.assertEqual(result.shares, 1500)
+
+    def test_skip_mode_rounds_down_to_nearest_lot(self):
+        account = _FakeAccount()
+        result = calc_position_size(
+            equity=1_000_000.0, entry_price=100.0, stop_loss=95.0,
+            cash_available=150_000.0, current_holdings_count=0, account=account,
+            lot_mode="skip",
+        )
+        self.assertTrue(result.approved)
+        self.assertEqual(result.shares, 1000)
+
+    def test_skip_mode_rejects_when_cannot_afford_even_one_lot(self):
+        account = _FakeAccount()
+        result = calc_position_size(
+            equity=1_000_000.0, entry_price=100.0, stop_loss=95.0,
+            cash_available=50_000.0, current_holdings_count=0, account=account,
+            lot_mode="skip",
+        )
+        # cash: floor(50000/100) = 500股，不足一張(1000股)
+        self.assertFalse(result.approved)
+        self.assertEqual(result.binding_constraint, "lot_size")
+        self.assertEqual(result.shares, 0)
+
 
 class TestPrioritizeCandidates(unittest.TestCase):
     def test_sorts_descending_by_default(self):
