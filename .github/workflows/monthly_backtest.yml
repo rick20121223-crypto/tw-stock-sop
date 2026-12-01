@@ -8,6 +8,9 @@ on:
     - cron: "0 22 1 * *"
   workflow_dispatch: {}   # 允許在 GitHub Actions 頁面手動觸發，方便測試
 
+permissions:
+  contents: write   # 要把回放明細 commit 回 repo
+
 jobs:
   backtest:
     runs-on: ubuntu-latest
@@ -29,3 +32,17 @@ jobs:
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
         run: python historical_backtest.py
+
+      - name: 把歷史回放明細 commit 回 repo
+        run: |
+          git config user.name "sop-notify-bot"
+          git config user.email "actions@github.com"
+          # historical_backtest.py 是整份覆寫（to_csv）、不是附加，所以這裡
+          # commit 的是「這次窗口的完整快照」。留在版控裡才不會像以前那樣
+          # 跑完只存在摘要信裡、事後找不回來；想看更長的樣本要拉大
+          # BACKTEST_MONTHS，不是靠這裡逐月累積列數。
+          # 回放全部抓取失敗時腳本會提早 exit 0 不寫檔，此時檔案內容沒變，
+          # git diff 為空就不會產生空 commit。
+          git add data/historical_backtest.csv
+          git diff --cached --quiet || git commit -m "更新核心持股歷史回放明細（自動）"
+          git push
