@@ -47,7 +47,6 @@ import csv
 import json
 import os
 import smtplib
-from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
@@ -62,7 +61,7 @@ from contract_liability import compute_latest_change, fetch_contract_liability_t
 from holding_shares import compute_consecutive_signals, fetch_major_holder_trend
 from multi_timeframe_check import full_check
 from sop_decision import RULES, classify_final
-from tw_time import taiwan_today
+from tw_time import taiwan_now, taiwan_today
 from stock_core import unique_watchlist
 
 STATE_FILE = Path(__file__).parent / "data" / "last_signals.json"
@@ -253,7 +252,7 @@ def append_signal_changes(changes: list, horizon: str) -> None:
         return
     SIGNAL_CHANGES_FILE.parent.mkdir(parents=True, exist_ok=True)
     file_exists = SIGNAL_CHANGES_FILE.exists()
-    now = datetime.now().isoformat(timespec="seconds")
+    now = taiwan_now().isoformat(timespec="seconds")
     with open(SIGNAL_CHANGES_FILE, "a", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         if not file_exists:
@@ -286,7 +285,9 @@ def _html_wrap(title: str, subtitle: str, body_html: str) -> str:
   <p style="margin:0 0 20px; color:#888; font-size:13px;">{subtitle}</p>
   {body_html}
   <p style="margin-top:24px; color:#aaa; font-size:11px; line-height:1.6;">
-    僅供輔助判讀，不構成投資建議。📅長線留倉依「週+日」整合結論。
+    僅供輔助判讀，不構成投資建議。📅長線留倉依「週+日+60分+5分」整合結論，
+    其中60分/5分是<b>執行當時的盤中狀態</b>——同一根日K在盤中不同時刻跑可能
+    得到不同結論，請對照標頭的資料基準與執行時刻。
     🏦大戶持股依TDCC集保週資料（僅台股個股/ETF），連續{HOLDING_CONSECUTIVE_N}週同向
     或單週變動達{HOLDING_JUMP_THRESHOLD:g}個百分點才提示。
     📈合約負債依FinMind季報資料（僅台股個股/ETF），每週一固定列出目前
@@ -317,13 +318,13 @@ def _section_html(title: str, cards_html: str) -> str:
     return f'<h3 style="margin:20px 0 8px; color:#444; font-size:15px;">{title}</h3>{cards_html}'
 
 
-def build_first_run_email(today: str, new_state: dict) -> tuple:
+def build_first_run_email(today: str, new_state: dict, basis: str) -> tuple:
     rows = sorted(
         new_state.values(),
         key=lambda v: BUCKET_ORDER.get(v.get("長期"), 9),
     )
 
-    plain_lines = [f"但丁股票SOP 通知已啟用（{today}）", "", "今天的起始分類（長期）：", ""]
+    plain_lines = [f"但丁股票SOP 通知已啟用（{today}）", basis, "", "今天的起始分類（長期）：", ""]
     for v in rows:
         badge = _source_badge(v.get("來源"))
         plain_lines.append(f"・{badge}{v['名稱']}（{v['代碼']}）：長期={v['長期']}")
@@ -343,8 +344,30 @@ def build_first_run_email(today: str, new_state: dict) -> tuple:
         '<p style="color:#888; font-size:13px; margin-top:16px;">'
         "之後只有分類「變化」時才會再寄信通知你。</p>"
     )
-    html = _html_wrap("但丁股票SOP 通知已啟用", today, html_body)
+    html = _html_wrap("但丁股票SOP 通知已啟用", f"{today}｜{basis}", html_body)
     return plain, html
+
+
+def _data_basis(log_rows: list) -> str:
+    """
+    這封信的「資料基準」：日K最後一根的實際交易日 + 本次執行的台灣時刻。
+
+    2026-12-01：診斷「信的結論跟問 chat 得到的不一致」時發現，長期分類
+    其實是 (日K, 執行當下的60分/5分) 的函數——同一根日K、同一個收盤價，
+    在盤中不同時刻跑會得到相反結論（實例：signal_log.csv 裡
+    2026-10-22 中鋼2002 同為 19.55 卻記到「觀望」與「買進」各一筆）。
+    信上只寫執行日期的話，無法分辨看到的是哪個瞬間的快照，所以這裡把
+    交易日與執行時刻都標出來。多檔股票的交易日不一致時（個股停牌、剛
+    上市資料不足）顯示成區間。
+    """
+    dates = sorted({r["date"] for r in log_rows if r.get("date")})
+    if not dates:
+        span = "無資料"
+    elif len(dates) == 1:
+        span = dates[0]
+    else:
+        span = f"{dates[0]}~{dates[-1]}"
+    return f"資料基準 {span}｜執行 {taiwan_now():%Y-%m-%d %H:%M}(台灣)"
 
 
 def _source_badge(source: str) -> str:
@@ -649,11 +672,11 @@ def _narrative_summary_html(summary: str) -> str:
 def build_change_email(today: str, long_changes: list,
                         holding_changes: list, contract_liability_rising: list,
                         industry_group_alerts: list, stop_loss_alerts: list,
-                        errors: list) -> tuple:
+                        errors: list, basis: str) -> tuple:
     errors = _summarize_errors(errors)
     summary = _build_narrative_summary(long_changes, holding_changes,
                                         contract_liability_rising)
-    plain_lines = [f"但丁股票SOP 訊號異動通知（{today}）"]
+    plain_lines = [f"但丁股票SOP 訊號異動通知（{today}）", basis]
     if summary:
         plain_lines += ["", summary]
     if stop_loss_alerts:
@@ -682,7 +705,7 @@ def build_change_email(today: str, long_changes: list,
             '<div style="margin-top:16px; padding:10px 14px; background:#fff8e1; '
             'border-radius:4px; color:#8a6d00; font-size:12px;">' + err_html + "</div>"
         )
-    html = _html_wrap("但丁股票SOP 訊號異動通知", today, html_body)
+    html = _html_wrap("但丁股票SOP 訊號異動通知", f"{today}｜{basis}", html_body)
     return plain, html
 
 
@@ -884,12 +907,13 @@ def main() -> None:
                     **contract_liability,
                 })
 
+    basis = _data_basis(log_rows)
     save_state(new_state)
     append_signal_log(today, log_rows)
     append_signal_changes(long_changes, "長期")
 
     if is_first_run:
-        plain, html = build_first_run_email(today, new_state)
+        plain, html = build_first_run_email(today, new_state, basis)
         print(plain)
         send_email(f"[但丁股票SOP] 通知已啟用（{today}）", plain, html, gmail_address, gmail_app_password)
         return
@@ -912,7 +936,7 @@ def main() -> None:
     contract_liability_rising.sort(key=lambda c: c.get("pct_change") or 0, reverse=True)
     plain, html = build_change_email(today, long_changes, holding_changes,
                                       contract_liability_rising, industry_group_alerts,
-                                      stop_loss_alerts, errors)
+                                      stop_loss_alerts, errors, basis)
     print(plain)
     send_email(f"[但丁股票SOP] 訊號異動通知（{today}）", plain, html, gmail_address, gmail_app_password)
 
