@@ -14,6 +14,8 @@ description: 在本 repo 判讀個股「買進／加碼／賣出減碼／觀望�
 
 **不要在這份檔案裡複寫任何門檻數值。** 一旦複寫，它就成為第二份真相，調完 yaml 後這裡會悄悄過期——那正是本技能要消滅的問題。
 
+claude.ai 帳號端另有一份同名 skill（chat 環境沒有 repo、跑不了引擎，不能刪），它的正式內容與維護方式見 [docs/claude_ai_skill_stock_sop.md](../../../docs/claude_ai_skill_stock_sop.md)。那份靠抓本 repo 的 public raw URL 取得門檻，同樣不複寫數值。
+
 ## 首選：直接跑引擎
 
 ```bash
