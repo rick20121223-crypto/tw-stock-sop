@@ -41,6 +41,9 @@ BAR_COLUMNS = ["date", "open", "max", "min", "close", "volume"]
 # 各執行緒裡各自開檔案，避免同一個交易日的檔案被並行讀寫。
 _lock = threading.Lock()
 _buffer = []  # [(timeframe, DataFrame), ...]
+# 已經警告過的「週期 + 缺哪些欄位」組合，同一種問題只印一次，不要整份
+# 清單每檔都印一行
+_warned = set()
 
 
 def archive_dir(timeframe: str) -> Path:
@@ -56,6 +59,17 @@ def collect(df: pd.DataFrame, timeframe: str, code: str) -> None:
         return
     missing = [c for c in BAR_COLUMNS if c not in df.columns]
     if missing:
+        # 刻意印出來、不要靜默跳過：BAR_COLUMNS 是照 stock_core.
+        # get_intraday_data() 目前的回傳欄位寫死的，哪天 Fugle 改欄位名稱
+        # （或 SDK 換版）就會整批存不進去。靜默跳過的話要等好幾個月後發現
+        # 歷史是空的才會知道，所以這裡一定要留下痕跡。
+        key = (timeframe, tuple(missing))
+        with _lock:
+            first_time = key not in _warned
+            _warned.add(key)
+        if first_time:
+            print(f"⚠️ 分K存檔略過：{timeframe} 缺少欄位 {missing}，"
+                  f"請檢查 stock_core.get_intraday_data() 的回傳欄位是否變了")
         return
     slim = df[BAR_COLUMNS].copy()
     slim["code"] = str(code)

@@ -2,6 +2,7 @@ import shutil
 import tempfile
 import threading
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import pandas as pd
@@ -93,6 +94,21 @@ class IntradayArchiveTest(unittest.TestCase):
         ia.collect(None, "60分", "2330")
         ia.collect(pd.DataFrame(), "60分", "2330")
         ia.collect(pd.DataFrame({"date": ["2026-12-01 09:00:00"]}), "60分", "2330")
+        self.assertEqual(ia.flush(), {})
+
+    def test_missing_columns_warn_once_not_silently(self):
+        """欄位對不上要留下痕跡（BAR_COLUMNS是照Fugle目前回傳欄位寫死的，
+        改版就會整批存不進去），但同一種問題只印一次、不要每檔都印。"""
+        ia._warned.clear()
+        bad = pd.DataFrame({"date": ["2026-12-01 09:00:00"], "open": [1.0]})
+
+        with unittest.mock.patch("builtins.print") as fake_print:
+            ia.collect(bad, "60分", "2330")
+            ia.collect(bad, "60分", "2344")
+            ia.collect(bad, "60分", "2368")
+
+        self.assertEqual(fake_print.call_count, 1)
+        self.assertIn("缺少欄位", fake_print.call_args[0][0])
         self.assertEqual(ia.flush(), {})
 
     def test_flush_clears_buffer(self):
