@@ -10,6 +10,8 @@ import numpy as np
 import requests
 import pandas as pd
 
+from tw_time import taiwan_today
+
 FINMIND_URL = "https://api.finmindtrade.com/api/v4/data"
 
 # Fugle 的頻率限制不是看單一執行緒送幾次，是看「所有執行緒加總」在同一
@@ -219,12 +221,22 @@ _INTRADAY_LOOKBACK_DAYS = {"60": 120, "5": 20}
 
 
 def get_intraday_data(symbol: str, timeframe: str, fugle_api_key: str,
-                       lookback_days: int = None) -> pd.DataFrame:
+                       lookback_days: int = None, to_date=None) -> pd.DataFrame:
     """
     抓取跨天的分K歷史資料。
     注意：Fugle 的 intraday.candles 端點只回傳「當天」這一個交易日的K棒，
     資料量不夠算 60分的MA240 / 5分的MA300，所以改用 historical.candles
     帶 from/to 日期區間，才能抓到跨天的歷史分K。
+
+    to_date 帶入時（date 或 'YYYY-MM-DD' 字串），抓取區間的右端釘在那一天，
+    不跟著執行當下的日期跑——給 multi_timeframe_check.full_check() 把
+    intraday 對齊「日K最後一根的交易日」用，讓長期判讀與執行時刻無關
+    （見該處註解與 test_intraday_pinned_to_data_date.py）。預設 None＝沿用
+    舊行為抓到今天，短線頁面(pages/1_短線進場.py)要的就是即時盤中資料。
+
+    「今天」一律從 tw_time.taiwan_today() 拿，不用 date.today()：
+    GitHub Actions runner 是UTC，台灣清晨00:00~08:00執行時UTC日期會是台灣
+    的前一天，抓取區間會整段偏掉（見 tw_time.py 開頭說明）。
     """
     from datetime import date, timedelta
 
@@ -234,7 +246,7 @@ def get_intraday_data(symbol: str, timeframe: str, fugle_api_key: str,
         lookback_days = _INTRADAY_LOOKBACK_DAYS.get(timeframe, 30)
 
     client = RestClient(api_key=fugle_api_key)
-    today = date.today()
+    today = date.fromisoformat(str(to_date)[:10]) if to_date else taiwan_today()
 
     # Fugle 對短時間內大量請求會回 429 Rate limit，而且是看「所有執行緒
     # 加總」的速率，不是單一執行緒送幾次——所以每次真正發送請求前都要

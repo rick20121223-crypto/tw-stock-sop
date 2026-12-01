@@ -29,6 +29,10 @@ def full_check(stock_id: str, market: str, api_token: str, fugle_api_key: str,
     if df_day.empty:
         raise ValueError(f"日線資料為空，請確認代碼 {stock_id} / 市場 {market} 是否正確")
     df_day = run_all_indicators(df_day, "日")
+    # intraday 的抓取區間要釘在這根日K的交易日，不能跟著執行當下的日期跑
+    # （見下方60分/5分區塊註解）。FinMind 的日線不含進行中的當日K棒，所以
+    # 這個日期本身就是「最後一個已收完的盤」。
+    data_date = str(df_day.iloc[-1]["date"])[:10]
     verdicts["日"] = evaluate_timeframe(df_day, "日")
     dataframes["日"] = df_day
 
@@ -58,9 +62,17 @@ def full_check(stock_id: str, market: str, api_token: str, fugle_api_key: str,
 
     # --- 60分 / 5分：只有台股個股/ETF支援（跟 streamlit_app.py 的限制一致），
     #     且需要 Fugle Key；沒填或抓取失敗都不能讓整個分析掛掉，略過即可。
+    #     intraday 一律釘在 data_date（最後一個已收完的盤），不抓進行中的
+    #     當日盤——否則長期分類會變成 (日K, 執行當下幾點幾分) 的函數：
+    #     2026-12-02 診斷發現 signal_log.csv 裡 2026-10-22 中鋼2002 同為收盤
+    #     19.55 卻記到「觀望」與「買進」各一筆（同日同價反向衝突共587次），
+    #     原因就是三個備援cron各自在盤中不同時刻跑、60分/5分還在跳動。
+    #     notify.yml 的168次schedule run延遲中位數2.7小時、68%落在台灣盤中，
+    #     排程時機無法依賴，所以改成讓結論與執行時刻無關。
+    #     短線頁面(pages/1_短線進場.py)不釘、要的就是即時盤中資料。
     if market == "TW" and fugle_api_key:
         try:
-            df_60 = get_intraday_data(stock_id, "60", fugle_api_key)
+            df_60 = get_intraday_data(stock_id, "60", fugle_api_key, to_date=data_date)
             if not df_60.empty:
                 df_60 = run_all_indicators(df_60, "60分")
                 verdicts["60分"] = evaluate_timeframe(df_60, "60分")
@@ -69,7 +81,7 @@ def full_check(stock_id: str, market: str, api_token: str, fugle_api_key: str,
             pass  # 60分資料抓取失敗，本次判讀略過該週期
 
         try:
-            df_5 = get_intraday_data(stock_id, "5", fugle_api_key)
+            df_5 = get_intraday_data(stock_id, "5", fugle_api_key, to_date=data_date)
             if not df_5.empty:
                 df_5 = run_all_indicators(df_5, "5分")
                 verdicts["5分"] = evaluate_timeframe(df_5, "5分")
