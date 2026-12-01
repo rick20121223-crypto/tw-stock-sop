@@ -55,6 +55,7 @@ from typing import Dict, Optional
 import pandas as pd
 
 import institutional_ranking as ir
+import intraday_archive as iar
 import jason_stock_mentions as jsm
 import youtube_stock_mentions as ytm
 from contract_liability import compute_latest_change, fetch_contract_liability_trend
@@ -726,7 +727,16 @@ def _check_long(code: str, market: str, api_token: str, fugle_api_key: str):
     分類本身。
     """
     try:
-        result = full_check(code, market, api_token, fugle_api_key, "2024-01-01")
+        # include_dataframes=True 只為了把 60分/5分 的K棒順手存檔（見
+        # intraday_archive.py 開頭說明：那層短線否決無法回測，只能從現在
+        # 開始累積）。這裡不會多打一次 Fugle API——要的就是判讀當下已經抓
+        # 回來的同一份資料。DataFrame 在本函式結束就離開作用域，不會像
+        # full_check() docstring 擔心的那樣整份清單一起留在記憶體裡。
+        result = full_check(code, market, api_token, fugle_api_key, "2024-01-01",
+                            include_dataframes=True)
+        for tf, df in result.get("原始資料", {}).items():
+            if tf in ("60分", "5分"):
+                iar.collect(df, tf, code)
         breakout = any(d.get("帶量突破") for d in result.get("各週期明細", {}).values())
         return classify_final(result["最終建議"]), result.get("收盤"), result.get("資料日期"), breakout, None
     except Exception as exc:  # noqa: BLE001
@@ -906,6 +916,18 @@ def main() -> None:
                     "name": name, "code": code, "market": market, "source": source,
                     **contract_liability,
                 })
+
+    # 分K存檔：集中在整份清單跑完後一次寫出（見intraday_archive.py開頭
+    # 說明）。放在is_first_run提早return之前，否則啟用通知的第一天會漏存
+    # 一次——而第一次執行正好是lookback帶回最多歷史、最值得存的那次。
+    # 存檔失敗純屬附帶副產品，不影響本次通知主流程。
+    try:
+        archived_bars = iar.flush()
+        if archived_bars:
+            print("分K存檔：" + "、".join(
+                f"{tf} 新增{n}個交易日" for tf, n in sorted(archived_bars.items())))
+    except Exception as exc:  # noqa: BLE001
+        print(f"分K存檔發生例外（不影響本次通知）：{exc}")
 
     basis = _data_basis(log_rows)
     save_state(new_state)

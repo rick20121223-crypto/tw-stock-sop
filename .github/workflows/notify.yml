@@ -57,7 +57,10 @@ jobs:
           # 失敗、或這次執行完全沒有訊號異動（signal_changes.csv 不會被
           # 寫出）時，git add 對不存在的路徑報錯、擋掉整個commit
           mkdir -p data/tpex_3insti_daily
+          # 分K存檔目錄同理：沒設FUGLE_API_KEY、或Fugle抓取失敗時不會產生，
+          # 先確保存在，避免git add對不存在的路徑報錯擋掉整個commit
+          mkdir -p data/intraday_60 data/intraday_5
           touch data/signal_changes.csv
-          git add data/last_signals.json data/signal_log.csv data/signal_changes.csv data/tpex_3insti_daily/
+          git add data/last_signals.json data/signal_log.csv data/signal_changes.csv data/tpex_3insti_daily/ data/intraday_60/ data/intraday_5/
           git diff --cached --quiet || git commit -m "更新 SOP 訊號狀態、每日紀錄與上櫃法人快照（自動）"
           git push
