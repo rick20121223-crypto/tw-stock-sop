@@ -22,9 +22,47 @@ URL，門檻仍然只有一份真相。
 都不得複寫任何門檻數值。改規則時只改 yaml，兩邊自動跟上（帳號端靠抓取、
 Code 端靠執行）。
 
-改動這份檔案後，要手動到 claude.ai → Settings → Capabilities/Skills 把
-`stock-sop-analyzer` 的內容換成下面分隔線以下的全文。沒有任何機制會自動
-同步，這是已知的手動步驟。
+改動這份檔案後，要手動把 claude.ai 帳號端 `stock-sop-analyzer` 的內容換成
+下面 ==== 以下的全文，**含開頭的 `---` YAML frontmatter 圍欄**——缺了它
+skill 不一定會報錯，只會安靜地不觸發。沒有任何機制會自動同步，這是已知的
+手動步驟，操作步驟見下節。
+
+## 怎麼更新帳號端那份（Claude in Chrome 操作步驟）
+
+2026-12-03 實際跑過一次（v5 → v6）的流程與踩到的坑。前提：使用者的 Chrome
+開著且擴充功能已連線；先讀 `anthropic-skills:chrome-browser` skill。
+
+1. `tabs_context_mcp` → `tabs_create_mcp` 開新分頁，導到
+   `https://claude.ai/settings/capabilities`（會被導向 `/new#settings/...`，
+   設定對話框會開起來）。
+2. 在設定的搜尋框輸入 **`Skills`**（英文）。搜「技能」會回「沒有符合的設定」
+   ——這個項目沒有中文索引。結果會出現「外掛程式 › Skills」。
+3. 進「外掛程式」頁 → 右上切到 **Skills** 分頁 → 點 `Stock sop analyzer`。
+4. 切到 **檔案** 分頁。結構是 plugin 形狀的兩個檔：
+   `.claude-plugin/plugin.json` 與 `skills/stock-sop-analyzer/SKILL.md`。
+5. 按 **編輯**（不要用「⋯」選單的「上傳新版本」）。就地編輯只動 SKILL.md，
+   不必重製 plugin.json，風險低很多。
+6. 點左側檔案樹的 `SKILL.md`，再 `find` 出編輯器元素，`cmd+a` 全選後輸入。
+
+   **坑一**：編輯器是 CodeMirror 的 contenteditable DIV，`form_input` 會失敗
+   （`Element type "DIV" is not a supported form input`），只能用 `computer`
+   的 `type`。
+
+   **坑二**：清單（`1.` `2.` `-`）後面的換行會自動繼承縮排，下一行若是 `##`
+   標題會變成清單內容。輸入標題前先 `shift+Home` 再 `Backspace` 清掉。
+
+   實測 `「」`、`（）`、`**粗體**`、`"$FINMIND_TOKEN"` 的引號都不會被自動
+   補字元破壞，但存檔前仍要驗。
+7. 用 `read_page` 帶編輯器的 `ref_id` 讀回全文驗證（整份都會 render，不是
+   只有可視行）。重點看 frontmatter 四行、四個粗體並排那行、含引號的指令行。
+8. 按 **儲存版本** → 確認視窗會列出變更檔案與增刪行數。
+   **確認只有 `skills/stock-sop-analyzer/SKILL.md`**，plugin.json 不該出現。
+9. 存檔後切到 **總覽** 分頁，確認描述已換成新的——這代表 YAML frontmatter
+   被正確解析。沒換就是 frontmatter 壞了。
+10. `tabs_close_mcp` 關掉自己開的分頁。
+
+安全網：舊版本保留在版本下拉選單（例：存成 v6 後 v5 仍在），可回滾。新版本
+要先通過 claude.ai 的安全性掃描才會啟用，存完不會立刻生效。
 
 ====
 
