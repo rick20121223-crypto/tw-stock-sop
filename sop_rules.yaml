@@ -416,6 +416,226 @@ add_rules:
   # 不是bug，只是這個鍵在預設模式下不生效，只有手動切回legacy模式才會用到。
 
 # ==================================================================
+# 進場規則 entry_rules（2026-12-06新增：試單／加碼）
+# ------------------------------------------------------------------
+# 來源：但丁老師的說明整理，**尚待逐條對原文**——不是已核對過的教材條文，
+# 跟本檔其他「依課程錄音/筆記」的區塊可信度不同，對原文之前不要把這裡的
+# 文字當成老師原話引用。
+#
+# 跟既有 buy_rules / add_rules 的關係（這一區不取代它們，完全不動既有路徑）：
+#   - buy_rules / add_rules：既有的「分數/偏多分數達標 → 買進/加碼」路徑。
+#   - entry_rules.trial：另一條獨立的進場路徑（急殺超跌後的止跌打底區
+#     試單）。既有路徑沒有這個情境——在老師描述的那個價位，現有規則會先
+#     被 sell_rules.key_ma_down_veto 判成賣出減碼，根本走不到買進。
+#   - entry_rules.add_position：「加碼」的前置否決層，不是另一套分數門檻。
+#     add_rules 先判出「加碼」之後，還要過這一層（第一代均線斜率必須明確
+#     向上 + 拉回測均線後再度轉強 + 已持有試單部位）才算數。
+#
+# ⚠️ 全區目前不產生任何買進/加碼訊號：只要底下任何一個參數的 status 還是
+#    pending，對應規則就不觸發，Dashboard 改顯示「規則待確認：缺○○參數」
+#    並列出缺哪幾個（見 pending_guard）。老師沒給的數字一律留 null，不要
+#    自己填一個看起來合理的值去湊——填下去就是在沒有依據的情況下開始發
+#    訊號，而且之後沒人分得出哪些數字是老師給的、哪些是補的。
+# ==================================================================
+entry_rules:
+
+  # ----------------------------------------------------------------
+  # 共用：pending 參數閘門
+  # ----------------------------------------------------------------
+  pending_guard:
+    enabled: true
+    # true（預設）：trial / add_position 底下只要有任一參數 status: pending，
+    # 該規則就不產生買進/加碼訊號，只顯示缺哪些參數。設 false 會讓規則拿
+    # null 值去比大小（必然出錯），只有在參數全部填齊、想暫時跳過這層檢查
+    # 時才需要動它。
+    message_template: "規則待確認：缺 {params} 參數"
+
+  # ----------------------------------------------------------------
+  # 試單（第一次進場）
+  # ----------------------------------------------------------------
+  # 【老師說明整理】
+  #   情境：急殺超跌後的止跌打底區
+  #   可以接受中長天期均線（如日線35MA、60分60MA）仍在下彎
+  #   條件：均線由「陡降」轉為「平緩」，且短週期（5分／60分）開始嘗試
+  #         站穩20MA
+  # ----------------------------------------------------------------
+  trial:
+    enabled: true
+
+    crash_definition:
+      value: null
+      status: pending
+      todo: "問老師：「急殺超跌」怎麼判定？自近期高點回落幾%＋觀察期間幾個交易日，還是用別的條件（連續長黑根數／跌破N日新低／乖離率超過門檻）？"
+      # 參考數字（**不是老師給的，不要直接填進 value**）：
+      # test_scaled_entry_crash.py 回測分批建倉時用 CRASH_THRESHOLD = -0.15
+      # （收盤自近期高點回落15%）當觸發；本檔 indicators.deviation_threshold
+      # 也有現成的乖離門檻（日0.20／60分0.10）可以當另一種操作化方向。
+
+    flatten_slope:
+      value: null
+      status: pending
+      todo: "問老師：均線「由陡降轉為平緩」的斜率門檻是多少、要觀察幾根K棒才算轉平緩？"
+      # 技術限制要一起問：現有 stock_core.ma_slope() 只回傳「上揚／下彎／
+      # 走平」三態，沒有「陡降 vs 平緩」的程度區分（兩者都算「下彎」）。
+      # 要實作這條就必須新增一個可量化的斜率強度指標，所以需要老師給的是
+      # 「角度」或「每根K棒的均線變化率」這類數字，不是形容詞。
+      lookback_bars:
+        value: null
+        status: pending
+        todo: "問老師：判斷轉平緩要比較幾根K棒前的均線值？（既有 indicators.ma_slope.lookback = 3，可能沿用，但老師沒確認）"
+
+    stand_above_20ma:
+      value: null
+      status: pending
+      todo: "問老師：「開始嘗試站穩20MA」的認定標準？要幾根收盤在20MA之上，還是「收上去之後回測不破」？回測不破的容忍度是多少%？"
+      # 老師原話是「開始嘗試站穩」——「嘗試」跟「站穩」在程式裡是兩種不同
+      # 的條件（前者可能只是盤中觸及、後者要收盤確認），需要老師講清楚是
+      # 哪一種，不要自己選一個。
+
+    timeframes:
+      short_term_account:
+        value: null
+        status: pending
+        todo: "問老師：短線帳戶的試單要看哪些週期？（中長天期看哪一條、短週期看哪一條）"
+      swing_account:
+        value: null
+        status: pending
+        todo: "問老師：波段帳戶的試單要看哪些週期？"
+      # 跟 ma_naming 連動、要一起問：老師說明把「60分60MA」當中長天期均線，
+      # 但本程式的 60分生死線是 MA240，MA60 目前只用在 min60_warning_zone
+      # （caveat-only、不計分）。「中長天期均線仍下彎可接受」這句要套在
+      # 60分的哪一條均線上，取決於 ma_naming 的答案。
+
+    failure_exit:
+      value: null
+      status: pending
+      todo: "問老師：打底失敗、再度破低時，試單部位怎麼出場？停損價設在哪（前低下方幾%／跌破哪條均線／固定虧損%）？是一次全出還是分批？"
+      # 這個參數不只影響出場：position_sizing.calc_position_size() 是用
+      # 「進場價到停損價的距離」反推股數，沒有有效停損價會直接拒絕核准
+      # （binding_constraint="invalid_stop_loss"）。也就是說這個參數沒填，
+      # 試單連股數都算不出來，不是「之後再補」的項目。
+
+    allow_below_key_ma: true
+    # 2026-12-06使用者決定（**不是老師原話**）：試單可以推翻
+    # sell_rules.key_ma_down_veto 這條硬否決——老師說明只講「可以接受中長
+    # 天期均線仍下彎」，沒有講到「股價是否已經跌破那條均線」，而在程式裡
+    # 這是兩個分開的條件（見 sop_decision._step2_ma：斜率下彎 AND 收盤跌破
+    # 才成立 key_ma_down_veto，直接判賣出減碼）。老師描述的急殺打底區，
+    # 股價通常還在生死線之下，不開這個例外的話 trial 永遠不會觸發。
+    # 風險已向使用者說明並由使用者決定：key_ma_down_veto 是現有系統擋左側
+    # 抄底最強的一道防線，開洞後「急殺止跌一下又繼續破底」也會被判成試單
+    # 買進。設 false 可退回保守行為（只在股價已站回生死線之上、但均線本身
+    # 仍下彎時才試單），不用改程式碼。
+    # 目前 trial 的參數全是 pending，規則不觸發，所以這個例外還沒有實際
+    # 生效；參數填齊前不會改變任何既有判讀結果。
+
+  # ----------------------------------------------------------------
+  # 加碼
+  # ----------------------------------------------------------------
+  # 【老師說明整理】
+  #   硬性否決：均線斜率必須明確向上。「第一代均線」具最高裁決權，只要
+  #             均線還往下壓，一律不加碼（可能只是破波段假反彈）
+  #   觸發：均線斜率持續上揚時，價格拉回測試 5MA、20MA、35MA 或 60MA
+  #         獲得支撐，且再度轉強
+  # ----------------------------------------------------------------
+  add_position:
+    enabled: true
+
+    require_existing_trial_position: true
+    # 2026-12-06使用者指定：沒有持股時不能觸發加碼，加碼的前提是已經持有
+    # 試單部位。⚠️ 實作上這是新的耦合：目前 sop_decision.evaluate_timeframe()
+    # 完全不看持倉（連 ledger_store 都沒 import），「加碼」只是訊號強度的
+    # 最高一級。要滿足這個前提，判讀層必須能查到該帳戶對這檔股票的持倉
+    # （ledger_store.list_positions()），見第2步。
+
+    first_gen_ma:
+      value: null
+      status: pending
+      todo: "問老師：「第一代均線」指的是哪一條？各週期分別是哪一條（日線是35MA嗎？60分是60MA還是240MA？）"
+      # 本程式目前的對應（供對照，確認前不要改）：生死線 KEY_MA＝日/週 MA35、
+      # 60分 MA240、5分 MA300；快均線 FAST_MA＝日/週 MA5、60分/5分 MA20。
+      # 「第一代指標」在既有註解裡指的是均線這一類指標整體（見
+      # taiwan_stock_mtm.py:148），不是特定某一條，所以不能直接推斷。
+
+    slope_up:
+      value: null
+      status: pending
+      todo: "問老師：「斜率明確向上」的門檻是多少、要觀察幾根K棒？（跟 trial.flatten_slope 同一個問題的另一端：現有 ma_slope() 只有上揚/下彎/走平三態，沒有「明確」的程度判斷）"
+      lookback_bars:
+        value: null
+        status: pending
+        todo: "問老師：判斷斜率向上要比較幾根K棒前的均線值？（既有 indicators.ma_slope.lookback = 3，可能沿用，未確認）"
+
+    pullback_tolerance:
+      value: null
+      status: pending
+      todo: "問老師：價格離均線多近才算「拉回測試」？用百分比（例如最低價在均線±X%以內）還是要求實際觸及/跌破後收回？"
+      # 參考（非老師數字）：indicators.left_side_platform.tolerance_pct = 0.02、
+      # indicators.rejected_rally_at_declining_ma.approach_tolerance = 0.02
+      # 是既有「貼近/碰到」的慣例值，但那是給平台價位用的，不是老師對均線
+      # 拉回給的數字。
+
+    pullback_ma_list:
+      value: null
+      status: pending
+      todo: "問老師：拉回測試的均線清單「5MA、20MA、35MA、60MA」在各週期分別對應哪幾條？（60分線目前沒有35MA、5分線目前沒有5MA/35MA/60MA，見 stock_core.TIMEFRAME_MA_PERIODS；要套用就得先確認是改週期還是改均線清單）"
+
+    re_strengthen:
+      value: null
+      status: pending
+      todo: "問老師：「再度轉強」怎麼認定？收紅K／站回5MA／指標配合（哪個指標、什麼條件）／還是要突破拉回前的高點？"
+
+  # ----------------------------------------------------------------
+  # 部位比例
+  # ----------------------------------------------------------------
+  sizing:
+    # 加總上限刻意不在這裡複製一份數字：trial_pct + add_pct × max_adds
+    # 不可超過「帳戶自己的單檔部位上限」ledger_store.Account.max_position_pct
+    # （預設值的單一來源在 trading_rules.yaml 的 account_defaults，目前
+    # data/paper_trading/accounts.csv 兩個帳戶實際都是 0.20＝20%）。
+    # 2026-12-06跟使用者確認：以實際生效的 20% 為準，不是 trading_rules.yaml
+    # 預設的 10%，帳本的 0.2 不改。
+    trial_pct:
+      value: null
+      status: pending
+      todo: "問老師：試單進多少部位？（佔帳戶淨值的%）"
+      # 參考（非老師這次說明給的數字）：既有 caveat 文字寫「先5-10%基本
+      # 部位」（sop_decision.py 的 ma120_second_leg_hint / 空頭假反彈試單），
+      # test_scaled_entry_crash.py 回測用 INITIAL_PCT = 0.10。
+    add_pct:
+      value: null
+      status: pending
+      todo: "問老師：每次加碼加多少部位？（佔帳戶淨值的%）"
+      # 參考（同上，非老師這次給的）：既有 caveat 寫「每日加碼約5%」，
+      # test_scaled_entry_crash.py 用 DAILY_ADD_PCT = 0.05。
+    max_adds:
+      value: null
+      status: pending
+      todo: "問老師：最多加碼幾次？（要能讓 trial_pct + add_pct × max_adds ≤ 帳戶單檔上限20%）"
+
+  # ----------------------------------------------------------------
+  # 均線命名對應
+  # ----------------------------------------------------------------
+  ma_naming:
+    teacher_label_to_program:
+      value: null
+      status: pending
+      todo: "問老師：圖上的均線名稱跟本程式均線的對應關係。老師軟體顯示35T、使用者軟體顯示60T，兩者是不是同一條、怎麼換算待確認。"
+    # ⚠️ 確認前**不要改動現有的均線定義**（stock_core.py 的
+    # TIMEFRAME_MA_PERIODS / FAST_MA / KEY_MA / HALF_YEAR_MA / YEAR_MA），
+    # 也不要改任何既有規則引用的均線。現狀供對照：
+    #   週    FAST_MA=MA5   KEY_MA(生死線)=MA35
+    #   日    FAST_MA=MA5   KEY_MA(生死線)=MA35   另有 MA10(第二關)/MA20(月線)/MA120(半年線)/MA240(年線)
+    #   60分  FAST_MA=MA20  KEY_MA(生死線)=MA240  另有 MA60(多空預警區間)/MA120(烏龜線)
+    #   5分   FAST_MA=MA20  KEY_MA(生死線)=MA300  另有 MA240
+    # 已知的具體對不上之處，問老師時一起確認：
+    #   ① 老師說明把「60分60MA」當中長天期均線，但程式的60分生死線是
+    #      MA240，MA60 目前只用在 min60_warning_zone（caveat-only、不計分）。
+    #   ② 加碼的拉回均線清單「5MA/20MA/35MA/60MA」在60分線缺35MA、5分線
+    #      只有20MA/240MA/300MA，清單無法直接套用（見 add_position.
+    #      pullback_ma_list）。
+
+# ==================================================================
 # 觀望 watch_rules（含強制降級為觀望的規則）
 # ==================================================================
 watch_rules:
