@@ -88,6 +88,8 @@ jobs:
           # 先確保存在，避免git add對不存在的路徑報錯擋掉整個commit
           mkdir -p data/intraday_60 data/intraday_5
           touch data/signal_changes.csv
-          git add data/last_signals.json data/signal_log.csv data/signal_changes.csv data/tpex_3insti_daily/ data/intraday_60/ data/intraday_5/
+          # 衝突紀錄只在真的發生衝突時才被建立，同樣先touch避免git add報錯
+          touch data/sop_rule_conflicts.csv
+          git add data/last_signals.json data/signal_log.csv data/signal_changes.csv data/sop_rule_conflicts.csv data/tpex_3insti_daily/ data/intraday_60/ data/intraday_5/
           git diff --cached --quiet || git commit -m "更新 SOP 訊號狀態、每日紀錄與上櫃法人快照（自動）"
           git push

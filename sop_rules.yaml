@@ -471,18 +471,21 @@ entry_rules:
       # （收盤自近期高點回落15%）當觸發；本檔 indicators.deviation_threshold
       # 也有現成的乖離門檻（日0.20／60分0.10）可以當另一種操作化方向。
 
-    flatten_slope:
+    # 技術限制，問老師時要一起講：現有 stock_core.ma_slope() 只回傳「上揚／
+    # 下彎／走平」三態，沒有「陡降 vs 平緩」的程度區分（兩者都算「下彎」）。
+    # 要實作這條就得新增一個可量化的斜率強度指標，所以需要老師給的是「角度」
+    # 或「每根K棒的均線變化率」這類數字，不是形容詞。
+    # 門檻與觀察根數刻意攤平成同一層的兩個參數，不要把 lookback_bars 塞在
+    # flatten_slope_threshold 裡面——pending 節點包 pending 節點時，閘門的
+    # 遞迴檢查容易漏判（實作時就踩到了，見 test_entry_rules_pending.py）。
+    flatten_slope_threshold:
       value: null
       status: pending
-      todo: "問老師：均線「由陡降轉為平緩」的斜率門檻是多少、要觀察幾根K棒才算轉平緩？"
-      # 技術限制要一起問：現有 stock_core.ma_slope() 只回傳「上揚／下彎／
-      # 走平」三態，沒有「陡降 vs 平緩」的程度區分（兩者都算「下彎」）。
-      # 要實作這條就必須新增一個可量化的斜率強度指標，所以需要老師給的是
-      # 「角度」或「每根K棒的均線變化率」這類數字，不是形容詞。
-      lookback_bars:
-        value: null
-        status: pending
-        todo: "問老師：判斷轉平緩要比較幾根K棒前的均線值？（既有 indicators.ma_slope.lookback = 3，可能沿用，但老師沒確認）"
+      todo: "問老師：均線「由陡降轉為平緩」的斜率門檻是多少？（要可量化：角度，或每根K棒的均線變化率%）"
+    flatten_slope_lookback_bars:
+      value: null
+      status: pending
+      todo: "問老師：判斷轉平緩要比較幾根K棒前的均線值？（既有 indicators.ma_slope.lookback = 3，可能沿用，但老師沒確認）"
 
     stand_above_20ma:
       value: null
@@ -557,14 +560,15 @@ entry_rules:
       # 「第一代指標」在既有註解裡指的是均線這一類指標整體（見
       # taiwan_stock_mtm.py:148），不是特定某一條，所以不能直接推斷。
 
-    slope_up:
+    # 同樣攤平成兩個參數，理由見 trial.flatten_slope_threshold 上方註解。
+    slope_up_threshold:
       value: null
       status: pending
-      todo: "問老師：「斜率明確向上」的門檻是多少、要觀察幾根K棒？（跟 trial.flatten_slope 同一個問題的另一端：現有 ma_slope() 只有上揚/下彎/走平三態，沒有「明確」的程度判斷）"
-      lookback_bars:
-        value: null
-        status: pending
-        todo: "問老師：判斷斜率向上要比較幾根K棒前的均線值？（既有 indicators.ma_slope.lookback = 3，可能沿用，未確認）"
+      todo: "問老師：「斜率明確向上」的門檻是多少？（跟 trial.flatten_slope_threshold 同一個問題的另一端：現有 ma_slope() 只有上揚/下彎/走平三態，沒有「明確」的程度判斷）"
+    slope_up_lookback_bars:
+      value: null
+      status: pending
+      todo: "問老師：判斷斜率向上要比較幾根K棒前的均線值？（既有 indicators.ma_slope.lookback = 3，可能沿用，未確認）"
 
     pullback_tolerance:
       value: null

@@ -56,6 +56,7 @@ import pandas as pd
 
 import institutional_ranking as ir
 import intraday_archive as iar
+import sop_rule_conflicts as src_conflicts
 import jason_stock_mentions as jsm
 import youtube_stock_mentions as ytm
 from contract_liability import compute_latest_change, fetch_contract_liability_trend
@@ -738,9 +739,17 @@ def _check_long(code: str, market: str, api_token: str, fugle_api_key: str):
             if tf in ("60分", "5分"):
                 iar.collect(df, tf, code)
         breakout = any(d.get("帶量突破") for d in result.get("各週期明細", {}).values())
-        return classify_final(result["最終建議"]), result.get("收盤"), result.get("資料日期"), breakout, None
+        # 2026-12-06：「平台守住 vs 均線否決加碼」的衝突案例，各週期各自
+        # 判，純粹讀取既有判讀結果附帶的欄位（見sop_decision.Verdict.
+        # ma_add_conflict），不影響分類本身。
+        conflicts = [
+            d["均線加碼衝突"] for d in result.get("各週期明細", {}).values()
+            if d.get("均線加碼衝突")
+        ]
+        return (classify_final(result["最終建議"]), result.get("收盤"),
+                result.get("資料日期"), breakout, conflicts, None)
     except Exception as exc:  # noqa: BLE001
-        return None, None, None, False, str(exc)
+        return None, None, None, False, [], str(exc)
 
 
 def _check_holding(code: str, market: str):
@@ -841,6 +850,7 @@ def main() -> None:
 
     new_state = {}
     long_changes, holding_changes = [], []
+    conflict_rows = []
     contract_liability_rising = []
     latest_closes: Dict[str, float] = {}
     errors = []
@@ -848,13 +858,13 @@ def main() -> None:
     check_contract_liability_today = _is_monday_in_taiwan()
 
     def _check_one(name, code, market, source):
-        long_bucket, long_close, long_date, long_breakout, long_err = _check_long(
+        long_bucket, long_close, long_date, long_breakout, long_conflicts, long_err = _check_long(
             code, market, api_token, fugle_api_key)
         holding = _check_holding(code, market)
         contract_liability = _check_contract_liability(
             code, market, api_token, check_contract_liability_today)
-        return (name, code, market, source, long_bucket, long_close, long_date, long_breakout, long_err,
-                holding, contract_liability)
+        return (name, code, market, source, long_bucket, long_close, long_date, long_breakout,
+                long_conflicts, long_err, holding, contract_liability)
 
     watchlist = full_watchlist()
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
@@ -863,8 +873,8 @@ def main() -> None:
             for name, code, market, source in watchlist
         ]
         for future in concurrent.futures.as_completed(futures):
-            (name, code, market, source, long_bucket, long_close, long_date, long_breakout, long_err,
-             holding, contract_liability) = future.result()
+            (name, code, market, source, long_bucket, long_close, long_date, long_breakout,
+             long_conflicts, long_err, holding, contract_liability) = future.result()
 
             if long_err is not None:
                 errors.append(f"{name}（{code}）長期：{long_err}")
@@ -889,6 +899,10 @@ def main() -> None:
             log_rows.append({"name": name, "code": code, "market": market,
                               "horizon": "長期", "close": long_close, "signal": long_bucket,
                               "date": long_date})
+
+            for conflict in long_conflicts:
+                conflict_rows.append({**conflict, "code": code, "name": name,
+                                       "data_date": str(long_date)[:10] if long_date else ""})
 
             if prev:
                 if prev.get("長期") and prev["長期"] != long_bucket:
@@ -933,6 +947,13 @@ def main() -> None:
     save_state(new_state)
     append_signal_log(today, log_rows)
     append_signal_changes(long_changes, "長期")
+    # 規則衝突紀錄：寫檔失敗純屬附帶副產品，不影響本次通知主流程
+    try:
+        written = src_conflicts.append_conflicts(conflict_rows)
+        if written:
+            print(f"規則衝突紀錄：新增{written}筆（平台守住 vs 均線否決加碼，待問老師優先順序）")
+    except Exception as exc:  # noqa: BLE001
+        print(f"寫入規則衝突紀錄發生例外（不影響本次通知）：{exc}")
 
     if is_first_run:
         plain, html = build_first_run_email(today, new_state, basis)

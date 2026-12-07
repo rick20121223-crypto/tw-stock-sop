@@ -34,7 +34,7 @@ import streamlit as st
 
 import institutional_ranking as ir
 from multi_timeframe_check import full_check
-from sop_decision import classify_final
+from sop_decision import classify_final, entry_rules_pending_messages
 from stock_core import unique_watchlist
 
 st.set_page_config(page_title="長線留倉", layout="wide", page_icon="📅")
@@ -112,6 +112,15 @@ st.caption(
     "（60分/5分）。對哪檔有興趣，按「查看完整分析」直接跳過去看日/週/60分"
     "/5分的完整明細。僅供輔助判讀，不構成投資建議。"
 )
+
+# ---- entry_rules（試單/加碼）參數待確認提示 ----
+# 2026-12-06新增。sop_rules.yaml的entry_rules區塊裡老師還沒給的參數都是
+# status: pending，只要還有pending，那兩條規則就不產生訊號——在Dashboard
+# 明講缺哪幾個，不要讓使用者以為試單/加碼規則已經在跑了。
+_entry_pending = entry_rules_pending_messages()
+if _entry_pending:
+    st.warning("🚧 但丁老師新增的進場規則尚未啟用（參數待向老師確認，期間不會產生試單/加碼訊號）：\n\n"
+                + "\n\n".join(f"- {m}" for m in _entry_pending))
 
 if not api_token:
     st.info("未設定 FinMind API Token，將使用免費額度（較容易觸發流量限制）。建議在左側輸入 Token，或部署時於 Secrets 設定 FINMIND_TOKEN。")

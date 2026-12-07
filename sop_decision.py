@@ -44,6 +44,92 @@ def _load_rules() -> dict:
 RULES = _load_rules()
 
 
+# ------------------------------------------------------------------
+# entry_rules（試單／加碼）的 pending 參數閘門
+# ------------------------------------------------------------------
+# 2026-12-06新增。sop_rules.yaml 的 entry_rules 區塊裡，老師還沒給數字的
+# 參數一律是 {value: null, status: pending, todo: ...}。只要某條規則依賴的
+# 參數還有 pending，那條規則就不產生買進/加碼訊號，改成回報「缺哪幾個
+# 參數」——規則的偵測邏輯本身要等老師回答才能寫（例如「急殺超跌」的答案
+# 是「回落X%」還是「連續N根長黑」，對應的是完全不同的程式），所以這裡
+# 只負責「還不能用」這件事，不預先猜測實作方式。
+#
+# 每條規則依賴哪些區塊（這個對應是本次實作的判斷，不是老師說明裡的內容）：
+#   trial        → entry_rules.trial + sizing.trial_pct + ma_naming
+#   add_position → entry_rules.add_position + sizing.add_pct/max_adds + ma_naming
+# ma_naming 兩條都算，因為均線名稱對應沒確認前，根本不知道「中長天期均線」
+# 跟「第一代均線」各自該取哪一條（見該區塊註解的兩處已知衝突）。
+# ------------------------------------------------------------------
+_ENTRY_RULE_DEPENDENCIES = {
+    "trial": (("trial",), ("sizing", "trial_pct"), ("ma_naming",)),
+    "add_position": (("add_position",), ("sizing", "add_pct"), ("sizing", "max_adds"),
+                      ("ma_naming",)),
+}
+
+
+def _walk_pending(node, path: str):
+    """遞迴找出 node 底下所有 status=="pending" 的參數，回傳其 YAML 路徑。"""
+    if not isinstance(node, dict):
+        return
+    if node.get("status") == "pending":
+        yield path
+    for key, value in node.items():
+        yield from _walk_pending(value, f"{path}.{key}" if path else str(key))
+
+
+def collect_pending_entry_params(rule: str) -> List[str]:
+    """回傳 `rule`（"trial" 或 "add_position"）還缺的參數路徑清單（已排序、
+    去重）。全部填齊就是空list。"""
+    entry_cfg = RULES.get("entry_rules", {})
+    deps = _ENTRY_RULE_DEPENDENCIES.get(rule)
+    if deps is None:
+        raise ValueError(f"未知的 entry_rules 規則名稱：{rule!r}")
+
+    pending = set()
+    for dep_path in deps:
+        node = entry_cfg
+        for key in dep_path:
+            node = node.get(key) if isinstance(node, dict) else None
+            if node is None:
+                break
+        else:
+            pending.update(_walk_pending(node, ".".join(dep_path)))
+    return sorted(pending)
+
+
+def entry_rule_ready(rule: str) -> bool:
+    """`rule` 的參數是否已經填齊、可以產生訊號。pending_guard.enabled=false
+    時一律視為可用（繞過這層檢查，見 sop_rules.yaml 該區塊註解）。"""
+    entry_cfg = RULES.get("entry_rules", {})
+    if not entry_cfg.get(rule, {}).get("enabled", False):
+        return False
+    if not entry_cfg.get("pending_guard", {}).get("enabled", True):
+        return True
+    return not collect_pending_entry_params(rule)
+
+
+def entry_rules_pending_report() -> Dict[str, List[str]]:
+    """{規則名稱: 缺的參數路徑}，只含還有 pending 的規則。全部填齊回傳空
+    dict。供 Dashboard 顯示「規則待確認：缺○○參數」用。"""
+    report = {}
+    for rule in _ENTRY_RULE_DEPENDENCIES:
+        missing = collect_pending_entry_params(rule)
+        if missing:
+            report[rule] = missing
+    return report
+
+
+def entry_rules_pending_messages() -> List[str]:
+    """把 entry_rules_pending_report() 轉成可直接顯示的字串清單。"""
+    template = RULES.get("entry_rules", {}).get("pending_guard", {}).get(
+        "message_template", "規則待確認：缺 {params} 參數")
+    labels = {"trial": "試單", "add_position": "加碼"}
+    return [
+        f"{labels.get(rule, rule)}｜" + template.format(params="、".join(missing))
+        for rule, missing in entry_rules_pending_report().items()
+    ]
+
+
 @dataclass
 class Verdict:
     conclusion: str                 # 買進 / 加碼 / 賣出減碼 / 觀望
@@ -53,6 +139,7 @@ class Verdict:
     caveats: List[str] = field(default_factory=list)
     volume_breakout_confirmed: bool = False  # 三角收斂帶量突破確認（見_detect_triangle_consolidation）
     suggested_exposure: Optional[int] = None  # 100/70/50/30/0，None=無法明確分類（見exposure_rules）
+    ma_add_conflict: Optional[dict] = None  # 「平台守住 vs 均線否決加碼」衝突案例，None=沒衝突（見_detect_ma_add_conflict）
 
 
 # ------------------------------------------------------------------
@@ -1015,6 +1102,48 @@ def _find_platform_support_resistance(df: pd.DataFrame, tf: str, latest: pd.Seri
     return support_levels, resistance_levels
 
 
+# ------------------------------------------------------------------
+# 「收盤守住左側平台支撐」判定。2026-12-06從_step6_left_side_platform()
+# 內部抽出來，讓均線/加碼衝突紀錄（_detect_ma_add_conflict）能重用同一個
+# 定義，不要兩邊各自實作一套「守住平台」——這份紀錄是要拿去問老師「平台
+# 優先還是均線裁決權優先」的證據，兩邊定義不一致的話證據本身就不可信。
+# 行為完全不變（純抽取，沒有改任何條件）。
+# ------------------------------------------------------------------
+def _held_platform_support(df: pd.DataFrame, latest: pd.Series,
+                           support_levels: List[Tuple[float, str]],
+                           ) -> Optional[Tuple[float, str]]:
+    """回傳目前「收盤落在左側平台支撐之上、且貼在容忍帶內（未破）」的那個
+    支撐 (價位, 來源標籤)；沒有就回傳 None。"""
+    cfg = RULES["indicators"]["left_side_platform"]
+    confirm_bars = cfg.get("confirm_bars", 1)
+    tolerance = cfg["tolerance_pct"]
+    close = latest["close"]
+
+    candidate_supports = [(s, src) for s, src in support_levels if s <= close]
+    if not candidate_supports:
+        return None
+    support, support_src = max(candidate_supports, key=lambda item: item[0])
+
+    if confirm_bars <= 1:
+        dist = (close - support) / support if support else float("inf")
+        near_support = 0 <= dist <= tolerance
+    else:
+        # 連續confirm_bars根收盤價都落在容忍帶內，才算「真的貼著支撐
+        # 整理」，不是單根雜訊越過帶子邊緣——2026-10-08短期雜訊反轉
+        # 診斷（diagnose_short_term_whipsaw.py）發現Step6出現在49.7%
+        # 的雜訊反轉事件中，是目前最大宗來源：股價貼著支撐/壓力整理
+        # 時，單根K棒的微小波動就會讓dist在容忍帶邊緣反覆跨進跨出，
+        # 直接帶動bias/score來回翻動。confirm_bars=1時完全不影響舊行為。
+        recent_closes = df["close"].tail(confirm_bars)
+        if support and len(recent_closes) == confirm_bars:
+            dists = (recent_closes - support) / support
+            near_support = bool(((dists >= 0) & (dists <= tolerance)).all())
+        else:
+            near_support = False
+
+    return (support, support_src) if near_support else None
+
+
 def _step6_left_side_platform(df: pd.DataFrame, tf: str, latest: pd.Series,
                                fast_slope_up: bool,
                                reasons: List[str], caveats: List[str],
@@ -1032,35 +1161,17 @@ def _step6_left_side_platform(df: pd.DataFrame, tf: str, latest: pd.Series,
     support_levels, resistance_levels = levels
 
     close = latest["close"]
-    confirm_bars = cfg.get("confirm_bars", 1)
     tolerance = cfg["tolerance_pct"]
 
     bias = 0.0
-    candidate_supports = [(s, src) for s, src in support_levels if s <= close]
-    if candidate_supports:
-        support, support_src = max(candidate_supports, key=lambda item: item[0])
-        if confirm_bars <= 1:
-            dist = (close - support) / support if support else float("inf")
-            near_support = 0 <= dist <= tolerance
+    held_support = _held_platform_support(df, latest, support_levels)
+    if held_support is not None:
+        support, support_src = held_support
+        if fast_slope_up:
+            bias += cfg["support_bonus"]
+            reasons.append(f"左側{support_src}支撐約 {support:.2f}附近拉回未破，且短線指標轉向，相對安全買點")
         else:
-            # 連續confirm_bars根收盤價都落在容忍帶內，才算「真的貼著支撐
-            # 整理」，不是單根雜訊越過帶子邊緣——2026-10-08短期雜訊反轉
-            # 診斷（diagnose_short_term_whipsaw.py）發現Step6出現在49.7%
-            # 的雜訊反轉事件中，是目前最大宗來源：股價貼著支撐/壓力整理
-            # 時，單根K棒的微小波動就會讓dist在容忍帶邊緣反覆跨進跨出，
-            # 直接帶動bias/score來回翻動。confirm_bars=1時完全不影響舊行為。
-            recent_closes = df["close"].tail(confirm_bars)
-            if support and len(recent_closes) == confirm_bars:
-                dists = (recent_closes - support) / support
-                near_support = bool(((dists >= 0) & (dists <= tolerance)).all())
-            else:
-                near_support = False
-        if near_support:
-            if fast_slope_up:
-                bias += cfg["support_bonus"]
-                reasons.append(f"左側{support_src}支撐約 {support:.2f}附近拉回未破，且短線指標轉向，相對安全買點")
-            else:
-                caveats.append(f"股價貼近左側{support_src}支撐約 {support:.2f}，但短線指標尚未轉向，先觀察不急著進場")
+            caveats.append(f"股價貼近左側{support_src}支撐約 {support:.2f}，但短線指標尚未轉向，先觀察不急著進場")
 
     candidate_resistance = [(r, src) for r, src in resistance_levels if r >= close]
     if candidate_resistance:
@@ -1080,6 +1191,52 @@ def _step6_left_side_platform(df: pd.DataFrame, tf: str, latest: pd.Series,
             caveats.append(f"股價接近左側{resistance_src}壓力區約 {resistance:.2f}，留意反彈受阻風險")
 
     return bias, support_levels
+
+
+# ------------------------------------------------------------------
+# 衝突紀錄：「價格守住平台」vs「均線斜率向下、加碼被否決」
+# ------------------------------------------------------------------
+# 2026-12-06新增，用途是蒐集案例去問老師「平台優先」跟「均線裁決權」哪個
+# 優先——**所以這裡刻意不做任何優先順序的判斷**，不改結論、不加分、不降級，
+# 只在兩邊說法打架時記一筆。目前的行為仍然是均線否決加碼（既有的
+# ma_step.key_down_penalty 與 watch_rules.bear_regime_fake_rally_guard），
+# 照老師這段說明不動。
+#
+# 「價格守住平台」故意同時記錄兩種既有的操作化方式，不自己選一個：
+#   held_platform     ：收盤貼著左側平台支撐之上、未破（Step6，_held_platform_support）
+#   second_leg_level  ：平台/前低打出兩次腳、底部未實質跌破（_detect_platform_second_leg）
+# 兩者涵蓋範圍不同（後者更嚴格、要求兩隻腳），哪一種才是老師說的「平台
+# 守住」要問過才知道，所以兩欄都留著讓使用者自己比對。
+# ------------------------------------------------------------------
+def _detect_ma_add_conflict(tf: str, latest: pd.Series, conclusion: str,
+                             key_col: str, key_slope: str,
+                             held_support: Optional[Tuple[float, str]],
+                             second_leg_level: Optional[float],
+                             ma_bias: float, score: float,
+                             strong_bullish: bool, bear_guard_triggered: bool,
+                             ) -> Optional[dict]:
+    """三個條件同時成立才算一筆衝突：①價格守住平台（兩種定義任一成立）
+    ②生死線斜率向下 ③最終結論不是「加碼」。都不成立就回傳 None。"""
+    platform_held = held_support is not None or second_leg_level is not None
+    if not platform_held or key_slope != "下彎" or conclusion == "加碼":
+        return None
+
+    return {
+        "timeframe": tf,
+        "platform_held_level": round(float(held_support[0]), 2) if held_support else None,
+        "platform_held_source": held_support[1] if held_support else "",
+        "second_leg_level": round(float(second_leg_level), 2) if second_leg_level is not None else None,
+        "ma_col": key_col,
+        "ma_slope": key_slope,
+        "close": round(float(latest["close"]), 2) if pd.notna(latest.get("close")) else None,
+        "conclusion": conclusion,
+        "ma_bias": ma_bias,
+        "score": score,
+        # 這兩欄讓使用者能分辨「本來就離加碼很遠」vs「真的被均線擋掉」：
+        # strong_bullish=True 代表 add_rules 的四項門檻其實都過了。
+        "strong_bullish": strong_bullish,
+        "bear_guard_triggered": bear_guard_triggered,
+    }
 
 
 # ------------------------------------------------------------------
@@ -1508,7 +1665,8 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str) -> Verdict:
     # 實際驗證過的條件（純粹看斜率方向）更嚴格，見sop_rules.yaml
     # kd365_veto_enabled區塊註解與對應回測（test_kd365_double_check.py）。
     kd365_veto_enabled = sell_cfg.get("kd365_veto_enabled", True)
-    key_slope_down = ma_slope(df, KEY_MA[tf], lookback=slope_lookback) == "下彎"
+    key_slope = ma_slope(df, KEY_MA[tf], lookback=slope_lookback)
+    key_slope_down = key_slope == "下彎"
     kd365_double_check_confirmed = dead_cross and kd365_cross_down and key_slope_down
     if kd365_double_check_confirmed:
         reasons.append(
@@ -1606,7 +1764,9 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str) -> Verdict:
     # 拉回去」的假反彈，不是「反彈測試均線被打回」這種還沒做偵測的進階
     # 型態。----
     bear_guard_cfg = watch_cfg.get("bear_regime_fake_rally_guard", {})
-    if bear_guard_cfg.get("enabled", True) and key_slope_down and conclusion in ("買進", "加碼"):
+    bear_guard_triggered = bool(
+        bear_guard_cfg.get("enabled", True) and key_slope_down and conclusion in ("買進", "加碼"))
+    if bear_guard_triggered:
         # 2026-10-31補強：日線的話，光有「兩次腳未破」不夠——backtest顯示
         # 單獨使用任一條件都沒有優於無條件基準的證據，只有「夾起單+兩次
         # 腳未破」同時成立才有效（見indicators.washout_recovery_second_leg
@@ -1736,10 +1896,21 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str) -> Verdict:
     if not reasons:
         reasons.append("各項指標訊號不明顯，暫無明確方向")
 
+    # ---- 2026-12-06新增：「平台守住 vs 均線否決加碼」衝突紀錄。只記錄，
+    # 不改變上面任何結論——優先順序待問老師（見_detect_ma_add_conflict）。----
+    held_support = (
+        _held_platform_support(df, latest, platform_support_levels)
+        if platform_support_levels else None
+    )
+    ma_add_conflict = _detect_ma_add_conflict(
+        tf, latest, conclusion, KEY_MA[tf], key_slope, held_support,
+        platform_second_leg_level, ma_bias, score, strong_bullish, bear_guard_triggered)
+
     return Verdict(conclusion=conclusion, confidence=confidence, score=score,
                     reasons=reasons, caveats=caveats,
                     volume_breakout_confirmed=triangle_breakout_confirmed,
-                    suggested_exposure=suggested_exposure)
+                    suggested_exposure=suggested_exposure,
+                    ma_add_conflict=ma_add_conflict)
 
 
 # ------------------------------------------------------------------
@@ -1915,7 +2086,8 @@ def combine_timeframes(verdicts: Dict[str, Verdict]) -> dict:
 
     detail = {
         tf: {"結論": v.conclusion, "信心": v.confidence, "理由": v.reasons, "但書": v.caveats,
-             "帶量突破": v.volume_breakout_confirmed, "建議曝險": v.suggested_exposure}
+             "帶量突破": v.volume_breakout_confirmed, "建議曝險": v.suggested_exposure,
+             "均線加碼衝突": v.ma_add_conflict}
         for tf, v in verdicts.items()
     }
 

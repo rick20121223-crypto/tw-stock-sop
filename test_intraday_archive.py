@@ -175,7 +175,7 @@ class CheckLongWiringTest(unittest.TestCase):
         orig = notify_email.full_check
         notify_email.full_check = fake_full_check
         try:
-            bucket, _close, _date, _breakout, err = notify_email._check_long(
+            bucket, _close, _date, _breakout, _conflicts, err = notify_email._check_long(
                 "2330", "TW", "token", "fugle")
         finally:
             notify_email.full_check = orig

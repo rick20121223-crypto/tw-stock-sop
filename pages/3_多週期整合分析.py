@@ -16,6 +16,7 @@ import streamlit as st
 from chart_builder import build_price_chart
 from holding_shares import align_to_trading_days, compute_consecutive_signals, fetch_major_holder_trend
 from multi_timeframe_check import full_check
+from sop_decision import entry_rules_pending_messages
 from stock_core import STOCK_NAME_MAP
 
 st.set_page_config(page_title="多週期整合分析", layout="wide")
@@ -117,6 +118,14 @@ st.caption(
     "長天期結構轉弱會否決短天期的反彈買訊；短天期轉弱不會推翻長天期多頭結構，"
     "但會提示先讓短打部位出場（為日線留倉，為五分出場）。僅供輔助判讀，不構成投資建議。"
 )
+
+# ---- entry_rules（試單/加碼）參數待確認提示 ----
+# 2026-12-06新增，跟首頁同一個來源（sop_decision.entry_rules_pending_messages）：
+# 只要entry_rules底下還有status: pending的參數，那兩條規則就不產生訊號。
+_entry_pending = entry_rules_pending_messages()
+if _entry_pending:
+    st.warning("🚧 但丁老師新增的進場規則尚未啟用（參數待向老師確認，期間不會產生試單/加碼訊號）：\n\n"
+                + "\n\n".join(f"- {m}" for m in _entry_pending))
 
 if not run_button and not auto_run:
     st.info("在左側選擇股票，按「執行多週期整合分析」開始。")
