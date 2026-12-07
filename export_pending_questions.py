@@ -1,0 +1,119 @@
+"""
+把 sop_rules.yaml 的 entry_rules 裡所有 status: pending 參數，導出成一份
+「要問但丁老師的清單」（Markdown），寫到 docs/ask-dante-pending-params.md。
+
+為什麼要用程式生成而不是手寫一份：老師每回答一題就會有參數從 pending
+變成填好的值，手寫的清單一定會跟設定檔脫鉤——問到一半分不清哪題已經問
+過、哪題還沒。重跑這支程式就重新生成，清單永遠等於「設定檔裡現在還缺
+的東西」。
+
+用法（在專案資料夾內執行）：
+    python3 export_pending_questions.py
+"""
+
+from pathlib import Path
+
+import yaml
+
+RULES_PATH = Path(__file__).with_name("sop_rules.yaml")
+OUT_PATH = Path(__file__).parent / "docs" / "ask-dante-pending-params.md"
+CONFLICTS_PATH = Path(__file__).parent / "data" / "sop_rule_conflicts.csv"
+
+SECTIONS = [
+    ("trial", "試單（第一次進場）"),
+    ("add_position", "加碼"),
+    ("sizing", "部位比例"),
+    ("ma_naming", "均線命名對應"),
+]
+
+
+def walk_pending(node, path=""):
+    """回傳 [(參數路徑, todo文字)]，深度優先、保留 YAML 裡的順序。"""
+    if not isinstance(node, dict):
+        return []
+    if node.get("status") == "pending":
+        return [(path, node.get("todo", ""))]
+    found = []
+    for key, value in node.items():
+        found.extend(walk_pending(value, f"{path}.{key}" if path else str(key)))
+    return found
+
+
+def conflict_summary() -> str:
+    """衝突紀錄的現況，附在清單最後供一起討論。"""
+    if not CONFLICTS_PATH.exists():
+        return "目前還沒有紀錄（排程每天收盤後才會寫入，見 sop_rule_conflicts.py）。"
+    import csv
+    with open(CONFLICTS_PATH, "r", newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    if not rows:
+        return "檔案已建立但還沒有案例。"
+    lines = [f"已累積 {len(rows)} 筆案例，最近 10 筆：", "",
+             "| 日期 | 代號 | 名稱 | 週期 | 收盤 | 平台價位 | 均線 | 斜率 | 當下結論 |",
+             "|---|---|---|---|---|---|---|---|---|"]
+    for r in rows[-10:]:
+        level = r.get("platform_held_level") or r.get("second_leg_level") or ""
+        lines.append(
+            f"| {r.get('data_date','')} | {r.get('code','')} | {r.get('name','')} "
+            f"| {r.get('timeframe','')} | {r.get('close','')} | {level} "
+            f"| {r.get('ma_col','')} | {r.get('ma_slope','')} | {r.get('conclusion','')} |")
+    return "\n".join(lines)
+
+
+def build_markdown(entry_rules: dict) -> str:
+    out = [
+        "# 要問但丁老師的參數清單",
+        "",
+        "> 這份檔案由 `export_pending_questions.py` 從 `sop_rules.yaml` 的 "
+        "`entry_rules` 區塊自動生成，**不要手改**——老師回答後請填進 "
+        "`sop_rules.yaml`（把該參數的 `value` 填上、移除 `status: pending` "
+        "與 `todo`），再重跑一次這支程式。",
+        "",
+        "規則來源是老師說明的整理，**尚待逐條對原文**。只要底下還有任何一個",
+        "參數沒填，對應規則就不產生試單/加碼訊號（Dashboard 會顯示缺哪幾個）。",
+        "",
+    ]
+
+    total = 0
+    for key, title in SECTIONS:
+        pending = walk_pending(entry_rules.get(key, {}), key)
+        if not pending:
+            out += [f"## {title}", "", "✅ 已全數填齊。", ""]
+            continue
+        total += len(pending)
+        out += [f"## {title}（還缺 {len(pending)} 項）", ""]
+        for path, todo in pending:
+            question = todo.replace("問老師：", "", 1).strip()
+            out += [f"- **{path.split('.', 1)[-1]}**", f"  - {question}", ""]
+
+    out += [
+        "---",
+        "",
+        f"**合計還缺 {total} 項。**",
+        "",
+        "## 另外要一起確認的：平台優先 vs 均線裁決權",
+        "",
+        "老師的加碼說明是「均線還往下壓就一律不加碼」，而 SOP 的左側平台",
+        "是「底不破不能砍單」。這兩句在「價格守住平台、但均線斜率向下」的",
+        "日子會打架。目前程式照老師這段說明讓**均線否決加碼**，並把每個",
+        "打架的案例記進 `data/sop_rule_conflicts.csv`，不自行決定優先順序。",
+        "",
+        conflict_summary(),
+        "",
+        "要問的是：這類情況應該以平台為準（底不破就可以加碼）還是以均線為準",
+        "（均線沒轉向就不加碼）？",
+        "",
+    ]
+    return "\n".join(out) + "\n"
+
+
+def main() -> None:
+    rules = yaml.safe_load(RULES_PATH.read_text(encoding="utf-8"))
+    markdown = build_markdown(rules.get("entry_rules", {}))
+    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    OUT_PATH.write_text(markdown, encoding="utf-8")
+    print(f"已寫出 {OUT_PATH}")
+
+
+if __name__ == "__main__":
+    main()
