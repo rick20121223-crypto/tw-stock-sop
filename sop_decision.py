@@ -1290,6 +1290,17 @@ def _step6_left_side_platform(df: pd.DataFrame, tf: str, latest: pd.Series,
     close = latest["close"]
     tolerance = cfg["tolerance_pct"]
 
+    # 未回補跳空缺口（2026-12-07新增）。預設只拿去產生提示；
+    # gap_levels.resistance_participates_in_scoring=true時，壓力側的缺口會
+    # 真的進到下面挑「最近壓力」的候選清單，能觸發resistance_penalty——這是
+    # 會改score/conclusion的對照開關，見sop_rules.yaml該處註解與
+    # test_gap_resistance_scoring_compare.py。支撐側不受這個開關影響。
+    gap_cfg = cfg.get("gap_levels", {})
+    gap_supports, gap_resistances = _find_unfilled_gap_levels(df, tf)
+    scoring_resistance_levels = resistance_levels
+    if gap_resistances and gap_cfg.get("resistance_participates_in_scoring", False):
+        scoring_resistance_levels = resistance_levels + gap_resistances
+
     bias = 0.0
     held_support = _held_platform_support(df, latest, support_levels)
     if held_support is not None:
@@ -1300,7 +1311,7 @@ def _step6_left_side_platform(df: pd.DataFrame, tf: str, latest: pd.Series,
         else:
             caveats.append(f"股價貼近左側{support_src}支撐約 {support:.2f}，但短線指標尚未轉向，先觀察不急著進場")
 
-    candidate_resistance = [(r, src) for r, src in resistance_levels if r >= close]
+    candidate_resistance = [(r, src) for r, src in scoring_resistance_levels if r >= close]
     if candidate_resistance:
         resistance, resistance_src = min(candidate_resistance, key=lambda item: item[0])
         today_high = latest.get("max", close)
@@ -1318,11 +1329,13 @@ def _step6_left_side_platform(df: pd.DataFrame, tf: str, latest: pd.Series,
             caveats.append(f"股價接近左側{resistance_src}壓力區約 {resistance:.2f}，留意反彈受阻風險")
 
     # ---- 2026-12-07新增：缺口撐壓 + 「壓力交代」提示 ----
-    # 純提示，刻意不碰上面的bias（resistance_penalty/support_bonus照舊只看
-    # 整理平台/前高前低/頸線那份候選清單），也不改回傳的support_levels——
+    # 預設是純提示：bias（resistance_penalty/support_bonus）照舊只看整理平台/
+    # 前高前低/頸線那份候選清單——除了壓力側在
+    # gap_levels.resistance_participates_in_scoring=true時例外（見上面
+    # scoring_resistance_levels）。不論開關如何，都不改回傳的support_levels：
     # 回傳值還要餵給兩次腳偵測與加碼衝突紀錄，不能被缺口改掉內容。
-    gap_supports, gap_resistances = _find_unfilled_gap_levels(df, tf)
-    if RULES["indicators"]["left_side_platform"].get("gap_levels", {}).get("resistance_test_caveat", True):
+    scoring_gap_resistance = bool(gap_cfg.get("resistance_participates_in_scoring", False))
+    if gap_cfg.get("resistance_test_caveat", True):
         today_high = latest.get("max", close)
         # 缺口與平台一起排序挑最近的那個壓力，容忍度沿用tolerance_pct
         all_resistance = [(r, src) for r, src in (resistance_levels + gap_resistances) if r >= close]
@@ -1330,10 +1343,14 @@ def _step6_left_side_platform(df: pd.DataFrame, tf: str, latest: pd.Series,
             resistance, resistance_src = min(all_resistance, key=lambda item: item[0])
             dist = (resistance - today_high) / resistance if resistance else float("inf")
             if -tolerance <= dist <= tolerance and close < resistance:
+                # 壓力側缺口已經參與計分時，不要再寫「不影響壓力扣分」——
+                # 那句話在開關打開後就不成立了
+                scored_here = scoring_gap_resistance and resistance_src in _GAP_LABELS
                 caveats.append(
                     f"⚠️ 測試壓力未過：盤中最高（{today_high:.2f}）已碰到左側{resistance_src}"
                     f"壓力約 {resistance:.2f}，但收盤（{close:.2f}）仍在壓力下方"
-                    "（僅提示，不影響壓力扣分）"
+                    + ("（本條僅提示；該缺口壓力本身已依開關參與扣分）" if scored_here
+                       else "（僅提示，不影響壓力扣分）")
                 )
     # 支撐側：缺口下緣被貼著測試時也給一句，否則缺口當支撐這半邊完全不會出聲
     gap_supports_below = [(g, src) for g, src in gap_supports if g <= close]

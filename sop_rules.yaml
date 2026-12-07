@@ -11,6 +11,12 @@
 #   ③left_side_platform.gap_levels：未回補跳空缺口納入Step6撐壓候選，
 #     標籤與「整理平台」「單次前高前低」分開，並新增「測試壓力未過」提示
 #     （不動既有resistance_penalty計分）。
+#   另外為規則③加了一個對照開關 gap_levels.resistance_participates_in_
+#   scoring（預設false＝維持「缺口只做提示」），用來測「讓缺口壓力真的扣分
+#   會不會更好」。64檔/36個月的擴大樣本顯示效果比21檔/24個月縮水很多、真正
+#   改掉conclusion的只有15天且方向不支持，**預設維持false**，詳見該區塊註解
+#   與 test_gap_resistance_scoring_compare(_wide).py、
+#   test_gap_resistance_scoring_switch.py。
 #   三條各有獨立開關（enabled），各有對應回測檔：
 #   test_open_reversal_caveat_backtest.py／test_obv_bull_trap_caveat_
 #   backtest.py／test_gap_levels_backtest.py。課程紀錄的數字已用FinMind
@@ -408,6 +414,39 @@ indicators:
       # 「壓力交代」提示：盤中最高碰到壓力（缺口或平台，容忍度沿用
       # tolerance_pct）但收盤仍在壓力下方 → 附加「測試壓力未過」。純提示，
       # 不動既有的resistance_penalty計分。
+      resistance_participates_in_scoring: false
+      # 2026-12-07加的對照開關，預設false＝上面講的「缺口只做提示」完全
+      # 不變。設true時，未回補向下跳空缺口會真的進到Step6挑「最近壓力」
+      # 的候選清單裡，碰到它也能觸發resistance_penalty（＝會改score與
+      # conclusion）。
+      # 為什麼要有這個開關：test_gap_levels_backtest.py的結果裡，三條新規則
+      # 只有「缺口來源」這一半有偏空證據（24個月/21檔，20日平均-2.30%、
+      # 下跌50.6%，n=172；基準是+6.31%/40.7%），平台來源那組跟基準沒差。
+      # 所以值得測「讓它真的扣分」會不會比只提示更好——比較結果見
+      # test_gap_resistance_scoring_compare.py。
+      # 注意這個開關原本預期是雙向的：缺口如果比平台更靠近收盤價，會「搶走」
+      # 最近壓力的位置，原本會觸發的平台扣分可能消失。實測結果是**從來沒
+      # 發生過**（21檔/24個月0筆、64檔/36個月0筆）——因為缺口夾在收盤價與
+      # 平台之間時，它離今日高點只會更近，平台進得了容忍帶、缺口一定也進得了，
+      # 扣分照樣發生、只是歸因換成缺口。所以這個開關實際上只會「多扣分」。
+      # 支撐側（向上跳空缺口 / support_bonus）**不在**這個開關範圍內，仍然
+      # 只做提示——一次只動一個變因，才看得出效果是誰造成的。
+      #
+      # 2026-12-07回測結果（test_gap_resistance_scoring_compare.py 與
+      # _wide.py），結論是**先維持false**：
+      #   21檔/24個月：新增的缺口扣分88筆，20日平均-1.36%／下跌49.4%
+      #     （基準+6.31%／40.7%）——看起來很有效。
+      #   64檔/36個月（擴大樣本，股票池沿用test_volume_bear_confirm_ma_gate_
+      #     wide.py）：新增的缺口扣分481筆，20日平均+1.15%／下跌50.1%
+      #     （基準+3.13%／47.3%；既有平台扣分那組是+2.61%／48.0%）——方向
+      #     還在（缺口>平台>基準的下跌比例排序兩個樣本一致），但效果縮水
+      #     很多，24個月那組明顯是被小樣本美化了。
+      #   真正影響決策的部分太小：481天裡只有15天真的改掉conclusion（全部
+      #     是觀望→賣出減碼），而那15天20日平均+1.81%、下跌比例只有40%，
+      #     樣本數<30不可信、方向也不支持。
+      #   判讀：缺口的價值目前看起來在「當一個價位/提示」，不在「當一分扣分」
+      #     ——±1分本來就很少跨過sell_rules.score_threshold(-3)。要翻預設值
+      #     之前，至少要等那15天那類樣本累積到30筆以上再看一次。
 
   ma120_second_leg:
     applicable_timeframes: ["日"]   # 半年線只有日線有明確定義
