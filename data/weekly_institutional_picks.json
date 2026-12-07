@@ -1,150 +1,150 @@
 {
-  "week_start": "2026-11-23",
-  "week_end": "2026-11-27",
-  "generated_at": "2026-11-30",
+  "week_start": "2026-11-30",
+  "week_end": "2026-12-04",
+  "generated_at": "2026-12-07",
   "buy": [
     {
-      "code": "2610",
+      "code": "2890",
       "market": "TW",
-      "name": "華航",
-      "net": 34812466,
+      "name": "永豐金",
+      "net": 60818222,
       "days": 5
     },
     {
       "code": "2412",
       "market": "TW",
       "name": "中華電",
-      "net": 25761845,
+      "net": 40276664,
       "days": 5
     },
     {
-      "code": "5871",
+      "code": "1802",
       "market": "TW",
-      "name": "中租-KY",
-      "net": 9684724,
-      "days": 5
-    },
-    {
-      "code": "1216",
-      "market": "TW",
-      "name": "統一",
-      "net": 9530643,
-      "days": 5
-    },
-    {
-      "code": "2618",
-      "market": "TW",
-      "name": "長榮航",
-      "net": 8129123,
+      "name": "台玻",
+      "net": 36983121,
       "days": 5
     },
     {
       "code": "2313",
       "market": "TW",
       "name": "華通",
-      "net": 7550605,
+      "net": 34660180,
       "days": 5
     },
     {
-      "code": "1101",
+      "code": "3045",
       "market": "TW",
-      "name": "台泥",
-      "net": 6866668,
+      "name": "台灣大",
+      "net": 30119840,
+      "days": 5
+    },
+    {
+      "code": "2886",
+      "market": "TW",
+      "name": "兆豐金",
+      "net": 25092266,
+      "days": 5
+    },
+    {
+      "code": "3105",
+      "market": "TW",
+      "name": "穩懋",
+      "net": 21431019,
+      "days": 4
+    },
+    {
+      "code": "2892",
+      "market": "TW",
+      "name": "第一金",
+      "net": 19270945,
+      "days": 5
+    },
+    {
+      "code": "2618",
+      "market": "TW",
+      "name": "長榮航",
+      "net": 17925983,
       "days": 5
     },
     {
       "code": "3481",
       "market": "TW",
       "name": "群創",
-      "net": 6730358,
-      "days": 5
-    },
-    {
-      "code": "1229",
-      "market": "TW",
-      "name": "聯華",
-      "net": 5523333,
-      "days": 5
-    },
-    {
-      "code": "5880",
-      "market": "TW",
-      "name": "合庫金",
-      "net": 4930459,
+      "net": 15898658,
       "days": 5
     }
   ],
   "sell": [
     {
-      "code": "1802",
+      "code": "2324",
       "market": "TW",
-      "name": "台玻",
-      "net": -105817727,
+      "name": "仁寶",
+      "net": -47894524,
       "days": 5
     },
     {
-      "code": "2884",
+      "code": "2891",
       "market": "TW",
-      "name": "玉山金",
-      "net": -36176698,
+      "name": "中信金",
+      "net": -39408587,
       "days": 5
     },
     {
-      "code": "2317",
+      "code": "5871",
       "market": "TW",
-      "name": "鴻海",
-      "net": -25212453,
-      "days": 5
-    },
-    {
-      "code": "2890",
-      "market": "TW",
-      "name": "永豐金",
-      "net": -24418059,
-      "days": 5
-    },
-    {
-      "code": "2801",
-      "market": "TW",
-      "name": "彰銀",
-      "net": -16512290,
+      "name": "中租-KY",
+      "net": -32266258,
       "days": 5
     },
     {
       "code": "2887",
       "market": "TW",
       "name": "台新新光金",
-      "net": -16220512,
+      "net": -28474537,
       "days": 5
     },
     {
-      "code": "2356",
+      "code": "2882",
       "market": "TW",
-      "name": "英業達",
-      "net": -15085194,
+      "name": "國泰金",
+      "net": -26416269,
       "days": 5
     },
     {
-      "code": "1301",
+      "code": "2615",
       "market": "TW",
-      "name": "台塑",
-      "net": -14866038,
+      "name": "萬海",
+      "net": -25948647,
       "days": 5
     },
     {
-      "code": "2324",
+      "code": "2884",
       "market": "TW",
-      "name": "仁寶",
-      "net": -12935316,
+      "name": "玉山金",
+      "net": -23675837,
       "days": 5
     },
     {
-      "code": "3702",
+      "code": "2834",
       "market": "TW",
-      "name": "大聯大",
-      "net": -12098645,
+      "name": "臺企銀",
+      "net": -21006084,
+      "days": 5
+    },
+    {
+      "code": "2812",
+      "market": "TW",
+      "name": "台中銀",
+      "net": -16691695,
+      "days": 5
+    },
+    {
+      "code": "2883",
+      "market": "TW",
+      "name": "凱基金",
+      "net": -14530126,
       "days": 5
     }
   ],
-  "tpex_days_available": 5
+  "tpex_days_available": 4
 }
