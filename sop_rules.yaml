@@ -1,3 +1,21 @@
+# updated 2026-12-07：依2026-12-06阿龜聯合課程（但丁老師）新增三條日線
+#   規則，**三條都只是caveat提示**——不計分、不改conclusion、不影響
+#   suggested_exposure，而且都還沒驗證過（回測檔已寫好但結論尚未納入
+#   預設值）：
+#   ①four_key_prices.open_reversal_caveat：開高走低＋爆量＋收破今開，
+#     分兩級（第二級＝同時收破Step6左側平台支撐，課程說當日收盤前出場）。
+#     volume_spike_ratio=2.0是暫定值、非課程數字。
+#   ②volume.obv_bull_trap_caveat：①成立但OBV均線仍判定上揚（還在加1分）
+#     時提示誘多出貨。附帶obv_bull_trap_suppress_bonus開關（預設false＝
+#     維持現狀不取消那1分）。
+#   ③left_side_platform.gap_levels：未回補跳空缺口納入Step6撐壓候選，
+#     標籤與「整理平台」「單次前高前低」分開，並新增「測試壓力未過」提示
+#     （不動既有resistance_penalty計分）。
+#   三條各有獨立開關（enabled），各有對應回測檔：
+#   test_open_reversal_caveat_backtest.py／test_obv_bull_trap_caveat_
+#   backtest.py／test_gap_levels_backtest.py。課程紀錄的數字已用FinMind
+#   核對過4927泰鼎-KY 2026-11-12（開62.4/高65.4/收58.3皆相符），核對過程
+#   與對不上的地方見本次commit訊息。
 # updated 2026-10-31：根據1030錄音「程式單權重配比」筆記，新增可選的
 #   scoring.mode="weighted_48_20_20"（均線48%／四關價20%／指標組
 #   (MACD+KD+CCI)20%），對照但丁老師原始程式單的加權計分邏輯。預設
@@ -111,6 +129,36 @@ indicators:
     # 145.0，但收139已經破底）完全不會被提示。只加caveat文字，不改變
     # 四關價原本回傳的-1/0/1，不影響分數/結論，待有backtest依據再評估
     # 是否要讓它真的參與判斷。
+
+    open_reversal_caveat:
+      # 2026-12-07新增，來源2026-12-06阿龜聯合課程（但丁老師）4927泰鼎-KY
+      # 2026-11-12案例：開62.4、盤中衝到65.4，收58.3已經跌破今開，當天量
+      # 52,198張是20日均量(12,760張，不含當日)的4.09倍——「開高走低＋爆量
+      # ＋收破今開」課程視為主力倒貨的表態。注意這天今收58.3並沒有跌破昨低
+      # 57.7，上面的close_below_low_caveat完全不會出聲，是真正的漏網情境。
+      # 兩級提示：第一級只講倒貨風險；第二級(同時收破Step6找到的左側平台
+      # 支撐/頸線)才是課程說的「當日收盤前就要出場」。
+      # 跟close_below_low_caveat同一根K棒同時成立時，兩條講的是同一件事、
+      # 但出場時點不同（那條是「留意隔日」、這條第二級是「當日收盤前」），
+      # 由程式在提示文字末端加一句說明以本條為準，不要讓使用者看到兩條
+      # 互相矛盾的指示（見sop_decision._open_reversal_caveat）。
+      enabled: true
+      applicable_timeframes: ["日"]   # 爆量倍數與「今開」都是日線概念
+      volume_spike_ratio: 2.0
+      # ⚠️ 2.0非但丁老師教材數字，是暫定值，待回測——課程只說「爆量」沒給
+      # 倍數。泰鼎那天是4.09倍，遠高於2.0，所以2.0抓得到該案例但一定會
+      # 多抓很多強度低得多的日子；test_open_reversal_caveat_backtest.py
+      # 用1.5/2.0/3.0三組比較，有結論再回來改這個數字。
+      volume_ma_bars: 20
+      volume_ma_excludes_today: true
+      # 20日均量刻意「不含當日」：爆量倍數要跟「之前的常態量」比，含當日
+      # 會讓爆量那根自己把分母拉高（泰鼎11/12含當日3.53倍 vs 不含當日
+      # 4.09倍），同一個門檻數字的實際鬆緊度會隨倍數大小漂移。這也不是
+      # 課程明講的口徑，是本repo的選擇，設成開關方便之後比對。
+      level2_requires_platform_break: true
+      # 第二級要「收盤同時跌破Step6左側支撐（整理平台／前低／W底頸線／
+      # 2026-12-07新增的未回補向上缺口）」才觸發，支撐候選清單直接重用
+      # indicators.left_side_platform那一份，不另外定義一套平台。
 
   ma_step:
     second_gate_ma: "MA10"     # 日線第二關快均線：站穩5MA之外，同時站上10MA視為止跌更明確
@@ -229,6 +277,20 @@ indicators:
     rising_bonus: 1     # OBV均線（或5分線用BBI）上揚
     falling_penalty: -1 # OBV均線（或5分線用BBI）下彎
 
+    obv_bull_trap_caveat:
+      # 2026-12-07新增，來源2026-12-06阿龜聯合課程（但丁老師）。情境：
+      # four_key_prices.open_reversal_caveat（開高走低爆量收破今開）成立，
+      # 但同一天OBV均線判定上揚、照現行規則還在加rising_bonus的1分——量
+      # 衝出來把OBV往上勾，價格卻是爆量收低，課程講的是誘多出貨，不是
+      # 量價同步。只附加提示，預設不動那1分。
+      enabled: true
+      obv_bull_trap_suppress_bonus: false
+      # 設true時取消那1分OBV加分（會影響score與結論，所以預設false維持
+      # 現狀）。要不要打開等test_obv_bull_trap_caveat_backtest.py跑完再
+      # 決定，不要未驗證就改預設行為。
+      # 註：抑制的是分數，_step4_volume已經寫進reasons的「OBV均線上揚」
+      # 那行文字仍會保留（保持透明度），另在caveats註明那1分被取消。
+
   mtm:
     applicable_timeframes: ["60分"]
     lookback_bars: 3    # 檢查近幾根K棒是否死叉翻空
@@ -320,6 +382,32 @@ indicators:
       # 並列但標籤分開（見_step6_left_side_platform()）。獨立開關，之後
       # 如果回測發現太雜訊可以直接關掉，不用改程式碼。
       enabled: true
+
+    gap_levels:
+      # 2026-12-07新增，來源2026-12-06阿龜聯合課程（但丁老師）：跳空缺口
+      # 本身就是撐壓，沒回補之前都還在。4927泰鼎-KY案例核對過——11/16低
+      # 51.7對11/17高50.8是一個向下跳空，到12/07都沒回補，課程口中的
+      # 「51.7缺口壓力」就是這個缺口的上緣；反彈段12/02盤中衝到49.7、
+      # 12/04衝到50.0，始終沒摸到它。
+      # 併入Step6撐壓候選清單，標籤跟「整理平台」「單次前高前低」分開
+      # （見_find_unfilled_gap_levels / _find_platform_support_resistance）。
+      enabled: true
+      applicable_timeframes: ["日"]   # 先只做日線，週/60分/5分不套用
+      # 缺口定義：今日低>昨日高＝向上跳空（區間＝昨高~今低，視為支撐）；
+      # 今日高<昨日低＝向下跳空（區間＝今高~昨低，視為壓力）。
+      # 回補採「完全回補」口徑：向上跳空要之後有K棒最低≤昨高才算回補，
+      # 向下跳空要之後有K棒最高≥昨低才算回補；只插進缺口一半不算回補、
+      # 缺口仍列為候選。這個口徑不是課程明講的，是本repo的選擇。
+      # 掛進候選清單的價位取「缺口遠端那一緣」，也就是回補線本身：支撐取
+      # 昨高（跌破＝缺口補掉、支撐消失），壓力取昨低（站上＝缺口補掉、
+      # 壓力解除）。一個缺口只掛一個價位，不把兩緣都丟進清單。
+      # 回看範圍沿用上面的platform_lookback_bars（日線60根）；但「有沒有
+      # 被回補」要用缺口之後的全部K棒檢查，不受exclude_recent_bars影響，
+      # 否則昨天剛被補掉的缺口還會被當成有效。
+      resistance_test_caveat: true
+      # 「壓力交代」提示：盤中最高碰到壓力（缺口或平台，容忍度沿用
+      # tolerance_pct）但收盤仍在壓力下方 → 附加「測試壓力未過」。純提示，
+      # 不動既有的resistance_penalty計分。
 
   ma120_second_leg:
     applicable_timeframes: ["日"]   # 半年線只有日線有明確定義

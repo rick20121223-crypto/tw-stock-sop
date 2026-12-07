@@ -165,14 +165,76 @@ def _step1_four_key_prices(tf: str, latest: pd.Series,
 
     # 今開沒跌破昨低，但盤中走弱、今收已經跌破昨低（長黑棒）——原規則
     # 只看今開，這種情況完全沒反應。只提示，不改變四關價分數。
-    if cfg.get("close_below_low_caveat", False) and pd.notna(latest.get("close")):
-        if latest["close"] < latest["昨低"]:
-            caveats.append(
-                f"⚠️ 今開雖未跌破昨低，但今收（{latest['close']:.2f}）已跌破昨低"
-                f"（{latest['昨低']:.2f}），盤中走弱力道不小，留意隔日是否延續轉弱"
-                "（僅提示，不計入四關價分數）"
-            )
+    if _close_below_prev_low(tf, latest):
+        caveats.append(
+            f"⚠️ 今開雖未跌破昨低，但今收（{latest['close']:.2f}）已跌破昨低"
+            f"（{latest['昨低']:.2f}），盤中走弱力道不小，留意隔日是否延續轉弱"
+            "（僅提示，不計入四關價分數）"
+        )
     return 0
+
+
+# ------------------------------------------------------------------
+# 「今開沒破昨低、但今收已破昨低」條件。2026-12-07從_step1_four_key_prices()
+# 內部抽出來（純抽取，條件一字未改），因為新增的open_reversal_caveat需要知道
+# 自己跟這條提示是不是同一根K棒——兩條講的是同一件事但出場時點不同，不抽
+# 出來就會變成兩份各自判斷同一件事的條件，調一邊忘了另一邊就會不一致。
+# ------------------------------------------------------------------
+def _close_below_prev_low(tf: str, latest: pd.Series) -> bool:
+    cfg = RULES["indicators"]["four_key_prices"]
+    if not cfg.get("close_below_low_caveat", False):
+        return False
+    if tf not in cfg.get("applicable_timeframes", ["日"]):
+        return False
+    if any(pd.isna(latest.get(col)) for col in ("今開", "昨高", "昨低", "close")):
+        return False
+    # 今開落在昨低~昨高之間（破昨低/過昨高都已由上面的±1分支處理掉，
+    # 走不到這條提示），且今收已經跌破昨低。
+    return bool(latest["昨低"] <= latest["今開"] <= latest["昨高"]
+                and latest["close"] < latest["昨低"])
+
+
+# ------------------------------------------------------------------
+# 開高走低＋爆量＋收破今開（2026-12-06阿龜聯合課程，但丁老師）
+# 純偵測，不計分、不改結論；提示文字由_open_reversal_caveat()產生。
+# 抽成獨立函式是為了讓回測檔（test_open_reversal_caveat_backtest.py /
+# test_obv_bull_trap_caveat_backtest.py）能逐日重用同一份條件，不要自己
+# 再寫一套。
+# ------------------------------------------------------------------
+def _detect_open_reversal(df: pd.DataFrame, tf: str, latest: pd.Series) -> Optional[dict]:
+    """條件全部成立時回傳量能細節dict，否則None。"""
+    cfg = RULES["indicators"]["four_key_prices"].get("open_reversal_caveat", {})
+    if not cfg.get("enabled", False):
+        return None
+    if tf not in cfg.get("applicable_timeframes", ["日"]):
+        return None
+
+    today_open = latest.get("open")
+    today_high = latest.get("max")
+    close = latest.get("close")
+    volume = latest.get("volume")
+    if any(pd.isna(v) for v in (today_open, today_high, close, volume)):
+        return None
+    # 盤中曾經往上衝（最高>今開）、收盤卻跌破今開
+    if not (today_high > today_open and close < today_open):
+        return None
+
+    bars = cfg.get("volume_ma_bars", 20)
+    if cfg.get("volume_ma_excludes_today", True):
+        vols = df["volume"].iloc[-(bars + 1):-1]
+    else:
+        vols = df["volume"].iloc[-bars:]
+    if len(vols) < bars or vols.isna().any():
+        return None
+    vol_ma = float(vols.mean())
+    if not vol_ma:
+        return None
+    ratio = float(volume) / vol_ma
+    if ratio < cfg.get("volume_spike_ratio", 2.0):
+        return None
+
+    return {"volume": float(volume), "volume_ma": vol_ma, "volume_ratio": ratio,
+            "open": float(today_open), "high": float(today_high), "close": float(close)}
 
 
 # ------------------------------------------------------------------
@@ -1044,6 +1106,71 @@ def _detect_triangle_consolidation(df: pd.DataFrame, tf: str,
 # - 拉回測到左側平台支撐未破 + 短線指標（快均線）轉向 → 相對安全買點，加分
 # - 反彈碰到左側平台壓力 + 今開無法過昨高（四關價否決）→ 應獲利了結，減分
 # ------------------------------------------------------------------
+# ------------------------------------------------------------------
+# 未回補跳空缺口 → 撐壓候選（2026-12-06阿龜聯合課程，但丁老師）
+# 標籤刻意跟「整理平台」「前高/前低（單次觸及）」分開，讓提示文字看得出來
+# 這個價位是缺口不是平台。
+#
+# 刻意**不**併進_find_platform_support_resistance()：那份清單同時餵給既有的
+# Step6計分（support_bonus/resistance_penalty）、兩次腳偵測
+# （_detect_platform_second_leg）與加碼衝突紀錄（_detect_ma_add_conflict），
+# 把缺口塞進去就會改到既有分數跟既有紀錄的內容——這次三條新規則都只做提示，
+# 所以缺口只在「新增的提示」那幾個地方跟平台候選合併使用（見
+# _step6_left_side_platform()尾段與_open_reversal_caveat()），既有行為一字
+# 不動。等回測有結論、決定讓缺口真的參與計分時，再把它併進那份清單。
+# ------------------------------------------------------------------
+_GAP_SUPPORT_LABEL = "向上跳空缺口（未回補）"
+_GAP_RESISTANCE_LABEL = "向下跳空缺口（未回補）"
+_GAP_LABELS = (_GAP_SUPPORT_LABEL, _GAP_RESISTANCE_LABEL)
+
+
+def _find_unfilled_gap_levels(df: pd.DataFrame, tf: str,
+                              ) -> Tuple[List[Tuple[float, str]], List[Tuple[float, str]]]:
+    """回傳 (support_levels, resistance_levels)，每個元素是 (價位, 來源說明)。
+
+    向上跳空（今低>昨高）未回補 → 支撐；向下跳空（今高<昨低）未回補 → 壓力。
+    掛進清單的價位取「回補線」那一緣：支撐用昨高（跌破＝缺口補掉），壓力用
+    昨低（站上＝缺口補掉），一個缺口只掛一個價位。
+    回看範圍沿用left_side_platform.platform_lookback_bars（跟整理平台同一段
+    左側歷史，同樣排除exclude_recent_bars根），但「有沒有被回補」一定要拿
+    缺口之後的**全部**K棒去檢查、含最近那幾根，否則昨天剛補掉的缺口還會被
+    當成有效撐壓。
+    """
+    cfg = RULES["indicators"]["left_side_platform"]
+    gap_cfg = cfg.get("gap_levels", {})
+    if not gap_cfg.get("enabled", False):
+        return [], []
+    if tf not in gap_cfg.get("applicable_timeframes", ["日"]):
+        return [], []
+
+    exclude_recent = cfg["exclude_recent_bars"]
+    lookback = cfg.get("platform_lookback_bars", {}).get(tf)
+    left_end = len(df) - exclude_recent      # 左側窗口右界（不含）
+    if left_end <= 1:
+        return [], []
+    left_start = max(1, left_end - lookback) if lookback else 1
+
+    highs, lows = df["max"], df["min"]
+    supports: List[Tuple[float, str]] = []
+    resistances: List[Tuple[float, str]] = []
+    for i in range(left_start, left_end):
+        prev_high, prev_low = highs.iloc[i - 1], lows.iloc[i - 1]
+        today_high, today_low = highs.iloc[i], lows.iloc[i]
+        if any(pd.isna(v) for v in (prev_high, prev_low, today_high, today_low)):
+            continue
+        if prev_high <= 0 or prev_low <= 0:
+            continue   # 資料有問題的K棒（0價），掛進候選只會污染後面的距離計算
+        if today_low > prev_high:
+            after_lows = lows.iloc[i + 1:]
+            if not bool((after_lows <= prev_high).any()):
+                supports.append((float(prev_high), _GAP_SUPPORT_LABEL))
+        elif today_high < prev_low:
+            after_highs = highs.iloc[i + 1:]
+            if not bool((after_highs >= prev_low).any()):
+                resistances.append((float(prev_low), _GAP_RESISTANCE_LABEL))
+    return supports, resistances
+
+
 def _find_platform_support_resistance(df: pd.DataFrame, tf: str, latest: pd.Series,
                                        w_bottom_neckline: Optional[float] = None,
                                        m_top_neckline: Optional[float] = None,
@@ -1190,7 +1317,100 @@ def _step6_left_side_platform(df: pd.DataFrame, tf: str, latest: pd.Series,
         elif near_resistance:
             caveats.append(f"股價接近左側{resistance_src}壓力區約 {resistance:.2f}，留意反彈受阻風險")
 
+    # ---- 2026-12-07新增：缺口撐壓 + 「壓力交代」提示 ----
+    # 純提示，刻意不碰上面的bias（resistance_penalty/support_bonus照舊只看
+    # 整理平台/前高前低/頸線那份候選清單），也不改回傳的support_levels——
+    # 回傳值還要餵給兩次腳偵測與加碼衝突紀錄，不能被缺口改掉內容。
+    gap_supports, gap_resistances = _find_unfilled_gap_levels(df, tf)
+    if RULES["indicators"]["left_side_platform"].get("gap_levels", {}).get("resistance_test_caveat", True):
+        today_high = latest.get("max", close)
+        # 缺口與平台一起排序挑最近的那個壓力，容忍度沿用tolerance_pct
+        all_resistance = [(r, src) for r, src in (resistance_levels + gap_resistances) if r >= close]
+        if all_resistance and pd.notna(today_high):
+            resistance, resistance_src = min(all_resistance, key=lambda item: item[0])
+            dist = (resistance - today_high) / resistance if resistance else float("inf")
+            if -tolerance <= dist <= tolerance and close < resistance:
+                caveats.append(
+                    f"⚠️ 測試壓力未過：盤中最高（{today_high:.2f}）已碰到左側{resistance_src}"
+                    f"壓力約 {resistance:.2f}，但收盤（{close:.2f}）仍在壓力下方"
+                    "（僅提示，不影響壓力扣分）"
+                )
+    # 支撐側：缺口下緣被貼著測試時也給一句，否則缺口當支撐這半邊完全不會出聲
+    gap_supports_below = [(g, src) for g, src in gap_supports if g <= close]
+    if gap_supports_below:
+        gap_support, gap_src = max(gap_supports_below, key=lambda item: item[0])
+        if 0 <= (close - gap_support) / gap_support <= tolerance:
+            caveats.append(
+                f"收盤（{close:.2f}）貼在左側{gap_src}的回補線 {gap_support:.2f}之上尚未補掉，"
+                "此處視為支撐（僅提示，不計分）"
+            )
+
     return bias, support_levels
+
+
+# ------------------------------------------------------------------
+# 規則1提示文字：開高走低＋爆量＋收破今開（2026-12-06阿龜聯合課程）
+# 分兩級，兩級都只是caveat，不計分、不改結論。
+# ------------------------------------------------------------------
+def _open_reversal_caveat(detail: Optional[dict], df: pd.DataFrame, tf: str, latest: pd.Series,
+                           support_levels: Optional[List[Tuple[float, str]]],
+                           caveats: List[str]) -> None:
+    if detail is None:
+        return
+    cfg = RULES["indicators"]["four_key_prices"]["open_reversal_caveat"]
+    ratio_desc = (f"量{detail['volume'] / 1000:,.0f}張為{cfg.get('volume_ma_bars', 20)}日均量"
+                  f"（{detail['volume_ma'] / 1000:,.0f}張）的{detail['volume_ratio']:.2f}倍")
+
+    # 第二級：收盤同時跌破左側支撐（整理平台/前低/頸線＋未回補向上缺口）。
+    # 缺口在這裡重算一次（_step6只拿它產生提示、沒有併進回傳的候選清單），
+    # 這條路徑只有在規則1已經成立時才跑，成本可忽略。
+    broken = None
+    if cfg.get("level2_requires_platform_break", True) and support_levels is not None:
+        gap_supports, _gap_resistances = _find_unfilled_gap_levels(df, tf)
+        below_close = [(lvl, src) for lvl, src in (list(support_levels) + gap_supports)
+                       if lvl > detail["close"]]
+        if below_close:
+            # 收盤跌破好幾個支撐時，取最靠近收盤（破得最淺）的那個來講
+            broken = min(below_close, key=lambda item: item[0])
+
+    if broken is not None:
+        level, src = broken
+        text = (f"🚨 開高走低爆量收破今開（開{detail['open']:.2f}／盤中高{detail['high']:.2f}／"
+                f"收{detail['close']:.2f}，{ratio_desc}），且收盤已跌破左側{src} {level:.2f}，"
+                "依課程應於當日收盤前出場")
+    else:
+        text = (f"⚠️ 開高走低爆量收破今開（開{detail['open']:.2f}／盤中高{detail['high']:.2f}／"
+                f"收{detail['close']:.2f}，{ratio_desc}），主力可能倒貨")
+
+    # 跟close_below_low_caveat同一根K棒時，兩條指的是同一件事，但那條說
+    # 「留意隔日是否延續轉弱」、這條第二級說「當日收盤前出場」，直接並列
+    # 會變成互相矛盾的兩個指示。不重述那條已經講過的數字，只補一句講清楚
+    # 以哪一條為準。
+    if _close_below_prev_low(tf, latest):
+        text += ("（與上方「今收跌破昨低」提示為同一根長黑棒、同一件事，"
+                 "出場時點以本條較嚴格的版本為準）")
+    text += "（僅提示，不計分、不改變結論）"
+    caveats.append(text)
+
+
+# ------------------------------------------------------------------
+# 規則2提示文字：OBV高檔假轉強（2026-12-06阿龜聯合課程）
+# 規則1成立、但同一天OBV均線仍判定上揚（還在加rising_bonus那1分）。
+# 回傳是否成立，讓呼叫端決定要不要依開關取消那1分。
+# ------------------------------------------------------------------
+def _obv_bull_trap_caveat(detail: Optional[dict], volume_bias: float,
+                           caveats: List[str]) -> bool:
+    cfg = RULES["indicators"]["volume"].get("obv_bull_trap_caveat", {})
+    if not cfg.get("enabled", False) or detail is None:
+        return False
+    if volume_bias <= 0:
+        return False
+    caveats.append(
+        "⚠️ OBV上勾但價格爆量收低，留意誘多出貨"
+        f"（開高走低收破今開，量為均量{detail['volume_ratio']:.2f}倍，"
+        "OBV均線卻仍判定上揚）"
+    )
+    return True
 
 
 # ------------------------------------------------------------------
@@ -1615,6 +1835,21 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str) -> Verdict:
         w_bottom_neckline=w_bottom_neckline, m_top_neckline=m_top_neckline)
     ma120_second_leg = _detect_ma120_second_leg(df, tf)
     platform_second_leg_level = _detect_platform_second_leg(df, tf, latest, platform_support_levels)
+
+    # ---- 2026-12-06阿龜聯合課程新增的兩條提示（都只加caveat）----
+    # 擺在Step6之後是因為第二級要用Step6找到的左側支撐候選；擺在score之前
+    # 是因為obv_bull_trap_suppress_bonus開關要能取消那1分OBV加分。
+    open_reversal = _detect_open_reversal(df, tf, latest)
+    _open_reversal_caveat(open_reversal, df, tf, latest, platform_support_levels, caveats)
+    if _obv_bull_trap_caveat(open_reversal, volume_bias, caveats):
+        obv_cfg = RULES["indicators"]["volume"]["obv_bull_trap_caveat"]
+        if obv_cfg.get("obv_bull_trap_suppress_bonus", False):
+            volume_bias -= RULES["indicators"]["volume"]["rising_bonus"]
+            caveats.append(
+                f"（obv_bull_trap_suppress_bonus=true：已取消OBV上揚的"
+                f"{RULES['indicators']['volume']['rising_bonus']}分加分，"
+                "上方reasons裡「OBV均線上揚」那行文字保留供對照）"
+            )
     ma_bias += _step2_washout_recovery_with_support(df, tf, latest, ma120_second_leg, reasons)
     ma_bias += _step2_rejected_rally_at_declining_ma(df, tf, latest, reasons)
     extreme_deviation = _check_extreme_deviation(tf, latest, reasons)

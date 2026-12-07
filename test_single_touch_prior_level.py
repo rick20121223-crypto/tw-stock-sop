@@ -83,7 +83,15 @@ def test_disabled_keeps_old_behavior():
     bias, _support_levels = _step6_left_side_platform(df, "日", latest, True, reasons, caveats)
 
     assert bias == 0.0, f"關閉開關後應該完全退回舊行為(bias=0)，實際bias={bias}"
-    assert not reasons and not caveats, f"關閉開關後不該有任何前高相關提示，實際reasons={reasons} caveats={caveats}"
+    # 2026-12-07：原本這行是 `not reasons and not caveats`，比這個測試的本意
+    # （「關掉single_touch後不該再有前高/前低相關提示」）寬太多——上面合成
+    # K棒的第6根是個單根長腳，兩側天然就各有一個跳空缺口，新增的gap_levels
+    # 提示（caveat-only、獨立開關，見sop_rules.yaml）會在這裡出聲，跟
+    # single_touch這個開關無關。改成只檢查「沒有前高/前低相關提示」，守住
+    # 這個測試真正要守的東西。
+    prior_level_hints = [t for t in reasons + caveats if "前高" in t or "前低" in t]
+    assert not reasons, f"關閉開關後不該有任何reasons，實際={reasons}"
+    assert not prior_level_hints, f"關閉開關後不該有任何前高/前低相關提示，實際={prior_level_hints}"
     print("✅ 關閉開關後，正確退回舊行為（單次前高不觸發任何提示）")
 
     cfg["single_touch_prior_level"]["enabled"] = True  # 還原，避免影響其他測試
