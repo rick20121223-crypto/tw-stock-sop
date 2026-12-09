@@ -100,7 +100,10 @@ def build_markdown(entry_rules: dict) -> str:
             out += ["## 已確認、不用再問的（供對照，避免重複問）", ""]
         out += [
             f"- **{item.get('question', '')}**",
-            f"  - 老師說法：{item.get('answer', '')}",
+            # 標籤刻意用中性的「答覆」：resolved 裡不是每一筆都來自老師
+            # （有使用者自己決定的，source 會註明），寫死「老師說法」會把
+            # 使用者的決定誤記成老師講的。來源一律看同一筆的 source。
+            f"  - 答覆：{item.get('answer', '')}",
             f"  - 對程式的影響：{item.get('implication', '')}",
             f"  - （{item.get('date', '')}／{item.get('source', '')}）",
             "",
