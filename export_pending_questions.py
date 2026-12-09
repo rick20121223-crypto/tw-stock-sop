@@ -19,7 +19,11 @@ RULES_PATH = Path(__file__).with_name("sop_rules.yaml")
 OUT_PATH = Path(__file__).parent / "docs" / "ask-dante-pending-params.md"
 CONFLICTS_PATH = Path(__file__).parent / "data" / "sop_rule_conflicts.csv"
 
+# 區段順序＝建議問老師的順序：先定方向的放前面，純填數字的放後面。
+# ⚠️ entry_rules 新增區塊時這裡一定要跟著加，否則那區的問題會從導出的清單
+# 裡悄悄消失（test_export_pending_questions.py 有一項專門鎖這件事）。
 SECTIONS = [
+    ("ma_projection_bars", "均線斜率判定（扣抵）"),
     ("trial", "試單（第一次進場）"),
     ("add_position", "加碼"),
     ("sizing", "部位比例"),
@@ -84,7 +88,23 @@ def build_markdown(entry_rules: dict) -> str:
         out += [f"## {title}（還缺 {len(pending)} 項）", ""]
         for path, todo in pending:
             question = todo.replace("問老師：", "", 1).strip()
-            out += [f"- **{path.split('.', 1)[-1]}**", f"  - {question}", ""]
+            # 區段本身就是參數節點時（例如 ma_projection_bars），path 就等於
+            # 區段名、沒有「.」可以切，這時直接拿區段名當標題
+            name = path.split(".", 1)[1] if "." in path else path
+            out += [f"- **{name}**", f"  - {question}", ""]
+
+    for item in entry_rules.get("resolved") or []:
+        if out[-1] != "":
+            out.append("")
+        if "## 已確認、不用再問的（供對照，避免重複問）" not in out:
+            out += ["## 已確認、不用再問的（供對照，避免重複問）", ""]
+        out += [
+            f"- **{item.get('question', '')}**",
+            f"  - 老師說法：{item.get('answer', '')}",
+            f"  - 對程式的影響：{item.get('implication', '')}",
+            f"  - （{item.get('date', '')}／{item.get('source', '')}）",
+            "",
+        ]
 
     out += [
         "---",

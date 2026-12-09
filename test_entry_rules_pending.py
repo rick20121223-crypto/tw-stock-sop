@@ -32,8 +32,9 @@ class TestPendingGate:
         trial_missing = sd.collect_pending_entry_params("trial")
         assert "trial.crash_definition" in trial_missing
         assert "trial.failure_exit" in trial_missing
-        assert "trial.flatten_slope_threshold" in trial_missing
-        assert "trial.flatten_slope_lookback_bars" in trial_missing
+        # 扣抵（2026-12-09老師說明）：原本的角度門檻參數已移除，改用共用的
+        # ma_projection_bars，trial/add_position 兩條都依賴它
+        assert "ma_projection_bars" in trial_missing
         assert "sizing.trial_pct" in trial_missing
         assert "ma_naming.teacher_label_to_program" in trial_missing
         # allow_below_key_ma 是使用者已決定的值，不是pending，不該出現在缺的清單裡
@@ -42,7 +43,7 @@ class TestPendingGate:
         add_missing = sd.collect_pending_entry_params("add_position")
         assert "add_position.first_gen_ma" in add_missing
         assert "add_position.re_strengthen" in add_missing
-        assert "add_position.slope_up_threshold" in add_missing
+        assert "ma_projection_bars" in add_missing
         assert "sizing.max_adds" in add_missing
         assert not any("require_existing_trial_position" in m for m in add_missing)
 
@@ -101,7 +102,12 @@ class TestYamlStillPending:
                     yield from walk(v, f"{path}.{k}" if path else k)
 
         pending = list(walk(sd.RULES["entry_rules"], "entry_rules"))
-        assert len(pending) == 17, f"pending參數數量變了（{len(pending)}），確認是刻意的再改這個數字"
+        # 刻意不斷言固定筆數：這個區塊會隨著「老師回答一題就少一個、發現
+        # 新問題就多一個」持續變動，寫死數字只會變成每次改設定檔都要跟著
+        # 改的噪音。真正該守住的不變量是下面兩條（value 必須是 null、todo
+        # 必須有內容），加上 test_export_pending_questions.py 那條「每個
+        # pending 參數都要出現在導出的清單裡」。
+        assert pending, "entry_rules 底下應該還有 pending 參數"
         for path, node in pending:
             assert node.get("value") is None, f"{path} 被填了預設值：{node.get('value')!r}"
             assert node.get("todo"), f"{path} 缺少 todo 說明"

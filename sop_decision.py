@@ -55,15 +55,19 @@ RULES = _load_rules()
 # 只負責「還不能用」這件事，不預先猜測實作方式。
 #
 # 每條規則依賴哪些區塊（這個對應是本次實作的判斷，不是老師說明裡的內容）：
-#   trial        → entry_rules.trial + sizing.trial_pct + ma_naming
+#   trial        → entry_rules.trial + sizing.trial_pct + ma_naming + ma_projection_bars
 #   add_position → entry_rules.add_position + sizing.add_pct/max_adds + ma_naming
+#                  + ma_projection_bars
 # ma_naming 兩條都算，因為均線名稱對應沒確認前，根本不知道「中長天期均線」
-# 跟「第一代均線」各自該取哪一條（見該區塊註解的兩處已知衝突）。
+# 跟「第一代均線」各自該取哪一條（見該區塊註解的已知衝突）。
+# ma_projection_bars（扣抵要推幾根）也是兩條都算：trial 要判「轉平緩」、
+# add_position 要判「轉上揚」，用的是同一個扣抵機制，只是目標狀態不同。
 # ------------------------------------------------------------------
 _ENTRY_RULE_DEPENDENCIES = {
-    "trial": (("trial",), ("sizing", "trial_pct"), ("ma_naming",)),
+    "trial": (("trial",), ("sizing", "trial_pct"), ("ma_naming",),
+               ("ma_projection_bars",)),
     "add_position": (("add_position",), ("sizing", "add_pct"), ("sizing", "max_adds"),
-                      ("ma_naming",)),
+                      ("ma_naming",), ("ma_projection_bars",)),
 }
 
 
