@@ -1311,17 +1311,20 @@ def _step6_left_side_platform(df: pd.DataFrame, tf: str, latest: pd.Series,
         else:
             caveats.append(f"股價貼近左側{support_src}支撐約 {support:.2f}，但短線指標尚未轉向，先觀察不急著進場")
 
+    # 「今開未過昨高」跟挑到哪個壓力無關，提到外面讓下方的缺口提示共用同一份
+    # 定義（2026-12-09純搬移，條件一字未改）
+    today_open, yesterday_high = latest.get("今開"), latest.get("昨高")
+    failed_to_break_prev_high = (
+        tf == "日" and pd.notna(today_open) and pd.notna(yesterday_high)
+        and today_open < yesterday_high
+    )
+
     candidate_resistance = [(r, src) for r, src in scoring_resistance_levels if r >= close]
     if candidate_resistance:
         resistance, resistance_src = min(candidate_resistance, key=lambda item: item[0])
         today_high = latest.get("max", close)
         dist = (resistance - today_high) / resistance if resistance else float("inf")
         near_resistance = -tolerance <= dist <= tolerance  # 含今日已觸及/接近壓力區
-        today_open, yesterday_high = latest.get("今開"), latest.get("昨高")
-        failed_to_break_prev_high = (
-            tf == "日" and pd.notna(today_open) and pd.notna(yesterday_high)
-            and today_open < yesterday_high
-        )
         if near_resistance and failed_to_break_prev_high:
             bias += cfg["resistance_penalty"]
             reasons.append(f"反彈碰到左側{resistance_src}壓力約 {resistance:.2f}，且今開未過昨高，宜獲利了結不凹單")
@@ -1343,15 +1346,44 @@ def _step6_left_side_platform(df: pd.DataFrame, tf: str, latest: pd.Series,
             resistance, resistance_src = min(all_resistance, key=lambda item: item[0])
             dist = (resistance - today_high) / resistance if resistance else float("inf")
             if -tolerance <= dist <= tolerance and close < resistance:
+                is_gap = resistance_src in _GAP_LABELS
                 # 壓力側缺口已經參與計分時，不要再寫「不影響壓力扣分」——
                 # 那句話在開關打開後就不成立了
-                scored_here = scoring_gap_resistance and resistance_src in _GAP_LABELS
-                caveats.append(
-                    f"⚠️ 測試壓力未過：盤中最高（{today_high:.2f}）已碰到左側{resistance_src}"
-                    f"壓力約 {resistance:.2f}，但收盤（{close:.2f}）仍在壓力下方"
-                    + ("（本條僅提示；該缺口壓力本身已依開關參與扣分）" if scored_here
-                       else "（僅提示，不影響壓力扣分）")
-                )
+                scored_here = scoring_gap_resistance and is_gap
+                # 升級版（2026-12-09）：只在「壓力來源是未回補缺口」且「今開
+                # 未過昨高」時出聲。文字裡引用的數字一定要是
+                # test_gap_resistance_scoring_compare(_wide).py的第⑤組
+                # （「升級版提示實際觸發的那些天」），不能借用第①組
+                # （「開關打開後新增的扣分」）——①多了一個「平台原本不會警告」
+                # 的隱含條件，範圍比這條提示窄（21檔/24個月實測88 vs 97），
+                # 成績也比較好看（20日-1.36% vs -3.43%、64檔版+1.15% vs +0.76%）。
+                # 拿①的數字來背書這條提示就是用別組的成績說自己的話。
+                # 為什麼走提示而不是扣分：那份回測顯示扣1分幾乎跨不過
+                # sell_rules.score_threshold(-3)，481天裡只有15天真的改掉
+                # conclusion、那15天方向還不支持（見sop_rules.yaml該處註解）。
+                # 提示文字裡保留「測試壓力未過」這幾個字，讓兩種版本可以用
+                # 同一個關鍵字抓（回測檔與test_gap_resistance_scoring_switch.py
+                # 都靠它比對）。
+                escalate = (is_gap and failed_to_break_prev_high and not scored_here
+                            and gap_cfg.get("resistance_escalated_caveat", True))
+                if escalate:
+                    caveats.append(
+                        f"⚠️ 測試壓力未過（缺口級）：盤中最高（{today_high:.2f}）碰到左側"
+                        f"{resistance_src} {resistance:.2f}，收盤（{close:.2f}）仍在下方，"
+                        "且今開未過昨高。回測（64檔/36個月/523筆事件，就是這條提示自己的"
+                        "觸發條件）顯示這類日子後20日平均+0.76%／下跌49.7%，無條件基準是"
+                        "+3.13%／47.3%——偏空但很弱，而且只有20日天期看得出差別（5日/10日"
+                        f"的下跌比例跟基準幾乎一樣）：建議當成「不加碼、不視為突破買點」，等"
+                        f"收盤站上 {resistance:.2f}（缺口回補）再談續攻"
+                        "（僅提示，不計分、不改變結論與建議持股水位）"
+                    )
+                else:
+                    caveats.append(
+                        f"⚠️ 測試壓力未過：盤中最高（{today_high:.2f}）已碰到左側{resistance_src}"
+                        f"壓力約 {resistance:.2f}，但收盤（{close:.2f}）仍在壓力下方"
+                        + ("（本條僅提示；該缺口壓力本身已依開關參與扣分）" if scored_here
+                           else "（僅提示，不影響壓力扣分）")
+                    )
     # 支撐側：缺口下緣被貼著測試時也給一句，否則缺口當支撐這半邊完全不會出聲
     gap_supports_below = [(g, src) for g, src in gap_supports if g <= close]
     if gap_supports_below:

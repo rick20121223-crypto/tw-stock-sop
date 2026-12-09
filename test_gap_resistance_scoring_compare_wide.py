@@ -47,7 +47,8 @@ if __name__ == "__main__":
             print(f"⚠️ {item['name']}（{item['code']}）：{item['error']}")
 
     ok = [item for item in fetched if not item["error"]]
-    buckets = {"added": [], "removed": [], "existing_platform": [], "baseline": []}
+    buckets = {"added": [], "removed": [], "existing_platform": [], "escalated": [],
+               "baseline": []}
     changed_days = []
     for item in ok:
         df_day, name = item["df"], item["name"]
@@ -61,6 +62,7 @@ if __name__ == "__main__":
         buckets["added"].extend(_collect(df_day, added["i"].tolist()))
         buckets["removed"].extend(_collect(df_day, removed["i"].tolist()))
         buckets["existing_platform"].extend(_collect(df_day, existing["i"].tolist()))
+        buckets["escalated"].extend(_collect(df_day, rows[rows["escalated"]]["i"].tolist()))
         buckets["baseline"].extend(_collect(df_day, rows["i"].tolist()))
         changed_days.extend((name, df_day, int(i)) for i in diff["i"].tolist())
 
@@ -72,6 +74,9 @@ if __name__ == "__main__":
     _print_stats("③ 既有平台壓力扣分（開/關都一樣，對照用）", buckets["existing_platform"])
     print()
     _print_stats("④ 無條件基準（隨便哪天進場）", buckets["baseline"])
+    print()
+    _print_stats("⑤ 升級版「測試壓力未過（缺口級）」提示實際觸發的那些天",
+                 buckets["escalated"])
 
     print(f"\n=== 第二段：conclusion 實際變化（只跑bias有差的 {len(changed_days)} 天，為精確值）===\n")
     transitions = Counter()

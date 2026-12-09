@@ -115,8 +115,36 @@ def test_gap_levels_disabled_keeps_old_behavior():
         gap_cfg["resistance_participates_in_scoring"] = original_scoring
 
 
+def test_escalated_caveat_fires_on_gap_with_failed_prev_high():
+    """升級版提示（2026-12-09）：壓力來源是未回補缺口、且今開未過昨高時，
+    改出講得更清楚的那一條；關掉開關就退回中性版。兩個版本都保留
+    「測試壓力未過」這幾個字，方便用同一個關鍵字比對。"""
+    gap_cfg = RULES["indicators"]["left_side_platform"]["gap_levels"]
+    original = gap_cfg.get("resistance_escalated_caveat", True)
+    df, latest = _build_gap_resistance_case()
+    try:
+        gap_cfg["resistance_escalated_caveat"] = True
+        bias, _reasons, caveats = _run(df, latest)
+        assert bias == 0.0, f"升級版仍然不該計分，實際bias={bias}"
+        hits = [c for c in caveats if "測試壓力未過" in c]
+        assert len(hits) == 1, f"同一天不該同時出現兩種版本的壓力提示，實際={hits}"
+        assert "缺口級" in hits[0], f"預期出升級版，實際={hits[0]}"
+        assert "不加碼" in hits[0] and "99.50" in hits[0], \
+            f"升級版應該給出「不加碼」與回補線價位，實際={hits[0]}"
+
+        gap_cfg["resistance_escalated_caveat"] = False
+        _bias, _reasons, caveats_off = _run(df, latest)
+        hits_off = [c for c in caveats_off if "測試壓力未過" in c]
+        assert len(hits_off) == 1 and "缺口級" not in hits_off[0], \
+            f"關掉後應該退回中性版，實際={hits_off}"
+        print("✅ 升級版提示開/關行為正確")
+    finally:
+        gap_cfg["resistance_escalated_caveat"] = original
+
+
 if __name__ == "__main__":
     test_gap_is_detected_as_unfilled_resistance()
     test_default_switch_off_does_not_score()
     test_switch_on_triggers_resistance_penalty()
     test_gap_levels_disabled_keeps_old_behavior()
+    test_escalated_caveat_fires_on_gap_with_failed_prev_high()

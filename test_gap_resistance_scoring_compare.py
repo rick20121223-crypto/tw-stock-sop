@@ -21,6 +21,12 @@ Step6挑「最近壓力」的位置，原本會觸發的平台扣分反而可能
     日子整份評估一定相同（bias只進score），所以只跑有差的那些天不是抽樣、
     是精確值。
 
+第⑤組（2026-12-09新增）量的是另一件事：gap_levels.resistance_escalated_
+caveat 那條「測試壓力未過（缺口級）」提示**自己**的觸發條件（最近壓力是未
+回補缺口 + 今開未過昨高）。不要拿第①組的數字去背書那條提示——①多了一個
+隱含條件「平台原本不會警告」，範圍比較窄（21檔/24個月實測88 vs 97），成績
+也比較好看。提示文字裡引用的數字一律取自第⑤組。
+
 這是偏空訊號，所以「新增扣分」那組要比基準更容易下跌才算有效；「扣分被
 移除」那組如果反而偏空，代表這個開關把有用的警告弄掉了。
 
@@ -46,6 +52,7 @@ BACKTEST_MONTHS_DEFAULT = 24
 MIN_TRUSTWORTHY_EVENTS = 30
 SWITCH_PATH = ("indicators", "left_side_platform", "gap_levels",
                "resistance_participates_in_scoring")
+ESCALATED_MARK = "測試壓力未過（缺口級）"
 
 
 def _set_switch(on: bool) -> None:
@@ -56,15 +63,18 @@ def _set_switch(on: bool) -> None:
 
 
 def _step6_bias(window: pd.DataFrame, latest: pd.Series, fast_slope_up: bool) -> tuple:
-    """回傳 (bias, 觸發扣分的壓力來源或None)。來源從reasons文字判斷——
-    _step6只回傳bias，沒有結構化地吐出是哪個壓力觸發的。"""
-    reasons = []
-    bias, _supports = _step6_left_side_platform(window, "日", latest, fast_slope_up, reasons, [])
+    """回傳 (bias, 觸發扣分的壓力來源或None, 有沒有出「缺口級」升級提示)。
+    來源從reasons文字判斷——_step6只回傳bias，沒有結構化地吐出是哪個壓力
+    觸發的。"""
+    reasons, caveats = [], []
+    bias, _supports = _step6_left_side_platform(window, "日", latest, fast_slope_up,
+                                                reasons, caveats)
     src = None
     for r in reasons:
         if "宜獲利了結不凹單" in r:
             src = "缺口" if any(label in r for label in _GAP_LABELS) else "平台/前高"
-    return bias, src
+    escalated = any(ESCALATED_MARK in c for c in caveats)
+    return bias, src, escalated
 
 
 def _load_day(code: str, market: str, api_token: str, backtest_months: int) -> pd.DataFrame:
@@ -101,12 +111,13 @@ def analyze_one(name: str, df_day: pd.DataFrame, backtest_start: str) -> dict:
         window, latest = df_day.iloc[:i + 1], df_day.iloc[i]
         fast_slope_up = ma_slope(window, FAST_MA["日"]) == "上揚"
         _set_switch(False)
-        bias_off, src_off = _step6_bias(window, latest, fast_slope_up)
+        bias_off, src_off, escalated = _step6_bias(window, latest, fast_slope_up)
         _set_switch(True)
-        bias_on, src_on = _step6_bias(window, latest, fast_slope_up)
+        bias_on, src_on, _esc_on = _step6_bias(window, latest, fast_slope_up)
         rows.append({"i": i, "date": df_day.loc[i, "date"],
                      "bias_off": bias_off, "bias_on": bias_on,
-                     "src_off": src_off, "src_on": src_on})
+                     "src_off": src_off, "src_on": src_on,
+                     "escalated": escalated})
     return {"name": name, "rows": pd.DataFrame(rows)}
 
 
@@ -149,7 +160,8 @@ if __name__ == "__main__":
             print(f"⚠️ {item['name']}（{item['code']}）：{item['error']}")
 
     ok = [item for item in fetched if not item["error"]]
-    buckets = {"added": [], "removed": [], "existing_platform": [], "baseline": []}
+    buckets = {"added": [], "removed": [], "existing_platform": [], "escalated": [],
+               "baseline": []}
     changed_days = []      # (name, df, i) 第二段要跑完整評估的日子
     for item in ok:
         df_day, name = item["df"], item["name"]
@@ -164,6 +176,7 @@ if __name__ == "__main__":
         buckets["added"].extend(_collect(df_day, added["i"].tolist()))
         buckets["removed"].extend(_collect(df_day, removed["i"].tolist()))
         buckets["existing_platform"].extend(_collect(df_day, existing["i"].tolist()))
+        buckets["escalated"].extend(_collect(df_day, rows[rows["escalated"]]["i"].tolist()))
         buckets["baseline"].extend(_collect(df_day, rows["i"].tolist()))
         changed_days.extend((name, df_day, int(i)) for i in diff["i"].tolist())
 
@@ -176,6 +189,12 @@ if __name__ == "__main__":
     _print_stats("③ 既有平台壓力扣分（開/關都一樣，對照用）", buckets["existing_platform"])
     print()
     _print_stats("④ 無條件基準（隨便哪天進場）", buckets["baseline"])
+    print()
+    # ⑤才是「升級版提示」文字裡該引用的那一組：它的觸發條件是「最近壓力是未
+    # 回補缺口 + 今開未過昨高」，不要求「平台原本不會警告」，所以範圍比①稍寬
+    # （21檔/24個月實測97 vs 88）。提示文字引用的數字必須是自己這組的。
+    _print_stats("⑤ 升級版「測試壓力未過（缺口級）」提示實際觸發的那些天",
+                 buckets["escalated"])
 
     print(f"\n=== 第二段：conclusion 實際變化（只跑bias有差的 {len(changed_days)} 天，"
           "bias相同的日子整份評估必然相同，故為精確值）===\n")
