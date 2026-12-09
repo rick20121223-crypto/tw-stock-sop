@@ -1,6 +1,13 @@
 """
-把 sop_rules.yaml 的 entry_rules 裡所有 status: pending 參數，導出成一份
-「要問但丁老師的清單」（Markdown），寫到 docs/ask-dante-pending-params.md。
+把 sop_rules.yaml 裡所有 status: pending 的待確認項目，導出成一份「要問
+但丁老師的清單」（Markdown），寫到 docs/ask-dante-pending-params.md。
+
+兩個來源刻意分開處理，因為性質不同：
+  - entry_rules：參數沒填就不發試單/加碼訊號的閘門，所以「合計還缺 N 項」
+    專指這一批（test_export_pending_questions.py 鎖著那個等式，不要把其他
+    東西混進去）。
+  - pending_questions：既有規則跟老師說法可能對不上的語意問題。不擋任何
+    訊號，但答案可能改掉既有規則的數字或作用方向，另成一節附在合計之後。
 
 為什麼要用程式生成而不是手寫一份：老師每回答一題就會有參數從 pending
 變成填好的值，手寫的清單一定會跟設定檔脫鉤——問到一半分不清哪題已經問
@@ -28,6 +35,13 @@ SECTIONS = [
     ("add_position", "加碼"),
     ("sizing", "部位比例"),
     ("ma_naming", "均線命名對應"),
+]
+
+
+# pending_questions 底下的分節。不計入「合計還缺 N 項」（那個數字專指
+# entry_rules 的閘門），也不會因為沒填而擋掉任何訊號。
+EXTRA_SECTIONS = [
+    ("existing_rules", "既有規則的語意待確認（不擋訊號）"),
 ]
 
 
@@ -64,12 +78,12 @@ def conflict_summary() -> str:
     return "\n".join(lines)
 
 
-def build_markdown(entry_rules: dict) -> str:
+def build_markdown(entry_rules: dict, pending_questions=None) -> str:
     out = [
         "# 要問但丁老師的參數清單",
         "",
         "> 這份檔案由 `export_pending_questions.py` 從 `sop_rules.yaml` 的 "
-        "`entry_rules` 區塊自動生成，**不要手改**——老師回答後請填進 "
+        "`entry_rules` 與 `pending_questions` 兩個區塊自動生成，**不要手改**——老師回答後請填進 "
         "`sop_rules.yaml`（把該參數的 `value` 填上、移除 `status: pending` "
         "與 `todo`），再重跑一次這支程式。",
         "",
@@ -109,11 +123,21 @@ def build_markdown(entry_rules: dict) -> str:
             "",
         ]
 
+    out += ["---", "", f"**合計還缺 {total} 項。**", ""]
+
+    for key, title in EXTRA_SECTIONS:
+        pending = walk_pending((pending_questions or {}).get(key, {}), key)
+        if not pending:
+            continue
+        out += [f"## {title}（{len(pending)} 項）", "",
+                "（這一節是既有規則的語意問題，不擋任何訊號、不計入上面的"
+                "合計，但答案可能改掉既有規則的數字或作用方向。）", ""]
+        for path, todo in pending:
+            question = todo.replace("問老師：", "", 1).strip()
+            name = path.split(".", 1)[1] if "." in path else path
+            out += [f"- **{name}**", f"  - {question}", ""]
+
     out += [
-        "---",
-        "",
-        f"**合計還缺 {total} 項。**",
-        "",
         "## 另外要一起確認的：平台優先 vs 均線裁決權",
         "",
         "老師的加碼說明是「均線還往下壓就一律不加碼」，而 SOP 的左側平台",
@@ -132,7 +156,8 @@ def build_markdown(entry_rules: dict) -> str:
 
 def main() -> None:
     rules = yaml.safe_load(RULES_PATH.read_text(encoding="utf-8"))
-    markdown = build_markdown(rules.get("entry_rules", {}))
+    markdown = build_markdown(rules.get("entry_rules", {}),
+                               rules.get("pending_questions", {}))
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUT_PATH.write_text(markdown, encoding="utf-8")
     print(f"已寫出 {OUT_PATH}")

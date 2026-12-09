@@ -58,3 +58,22 @@ def test_填齊的區段顯示已完成(tmp_path):
                               "sizing": {}, "ma_naming": {}})
     assert "✅ 已全數填齊。" in md
     assert "合計還缺 0 項" in md
+
+
+def test_pending_questions_有列出來且不計入合計():
+    """pending_questions 是既有規則的語意問題，要出現在清單裡，但不能混進
+    「合計還缺N項」——那個數字專指 entry_rules 的閘門（會擋試單/加碼訊號）。
+    EXTRA_SECTIONS 漏掉一個分節時，那區的問題會悄悄消失，這條擋那個。"""
+    rules = epq.yaml.safe_load(epq.RULES_PATH.read_text(encoding="utf-8"))
+    pq = rules["pending_questions"]
+    md = epq.build_markdown(rules["entry_rules"], pq)
+
+    entry_total = len(epq.walk_pending(rules["entry_rules"], ""))
+    assert f"合計還缺 {entry_total} 項" in md, "pending_questions 被誤算進閘門計數"
+
+    pending = epq.walk_pending(pq, "")
+    assert pending, "pending_questions 不該是空的"
+    for path, todo in pending:
+        name = path.split(".", 1)[1] if "." in path else path
+        assert f"**{name}**" in md, f"{path} 沒有出現在導出的清單裡（EXTRA_SECTIONS 漏了？）"
+        assert todo.strip(), f"{path} 沒有 todo，導出的清單會是空問題"

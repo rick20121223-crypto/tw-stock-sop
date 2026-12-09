@@ -1,6 +1,6 @@
 # 要問但丁老師的參數清單
 
-> 這份檔案由 `export_pending_questions.py` 從 `sop_rules.yaml` 的 `entry_rules` 區塊自動生成，**不要手改**——老師回答後請填進 `sop_rules.yaml`（把該參數的 `value` 填上、移除 `status: pending` 與 `todo`），再重跑一次這支程式。
+> 這份檔案由 `export_pending_questions.py` 從 `sop_rules.yaml` 的 `entry_rules` 與 `pending_questions` 兩個區塊自動生成，**不要手改**——老師回答後請填進 `sop_rules.yaml`（把該參數的 `value` 填上、移除 `status: pending` 與 `todo`），再重跑一次這支程式。
 
 規則來源是老師說明的整理，**尚待逐條對原文**。只要底下還有任何一個
 參數沒填，對應規則就不產生試單/加碼訊號（Dashboard 會顯示缺哪幾個）。
@@ -86,6 +86,16 @@
 ---
 
 **合計還缺 17 項。**
+
+## 既有規則的語意待確認（不擋訊號）（2 項）
+
+（這一節是既有規則的語意問題，不擋任何訊號、不計入上面的合計，但答案可能改掉既有規則的數字或作用方向。）
+
+- **watch_support_held_direction**
+  - 「觀望但均線支撐未破」時建議部位是**保留**七至八成，還是只**留**二至三成（＝砍掉七至八成）？exposure_rules.watch_support_held 目前填70（保留七成），註解寫老師原話「7至8成」；但2026-12-09使用者提供的課程整理裡，聯茂案例講的是「反彈挑戰下彎的35MA過不去，盤中果斷砍掉七至八成」——同一個數字兩種相反語意，差50個百分點。
+
+- **rejected_rally_purpose**
+  - 「均線仍下彎時，反彈貼近均線卻測不過」這個型態，是用來(a)對多單扣分／提前出場，還是(b)當成空單的順勢加碼進場點？indicators.rejected_rally_at_declining_ma 的註解寫的是「順勢加碼空點」，但實作是 penalty -1 接進 ma_bias（＝對多單扣分），兩者不是同一件事。
 
 ## 另外要一起確認的：平台優先 vs 均線裁決權
 
