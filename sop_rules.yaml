@@ -246,6 +246,32 @@ indicators:
     # confirm/weekly_kd_golden_cross走同一套流程）。
     enabled: true
 
+  min60_long_term_zone:
+    # 2026-12-09使用者答覆新增：60分的「生死防線」是分層三條，MA240＝核心
+    # 多空線／長線裁決（約一年平均成本），而且股價常以MA120～MA240當長線
+    # 多空區間。既有規則只做了上漲方向（min60_turtle_confirm：20＋120＋240
+    # 三線同步站上加分），下跌方向只有「實質跌破MA240」會被
+    # sell_rules.key_ma_down_veto 抓到（60分KEY_MA就是MA240），中間那段
+    # 「已經跌進120～240區間、但240MA還沒破」完全不會出聲——這條就是補
+    # 那一段。
+    #
+    # 刻意只在 MA240 <= 收盤 < MA120 時提示，跌破MA240之後閉嘴：那時
+    # KEY_MA的硬否決已經在講同一件事，兩邊都出聲就是重複（比照
+    # four_key_prices.open_reversal_caveat 跟 close_below_low_caveat
+    # 那次「同一根K棒兩條規則講同一件事」的處理原則）。MA120在MA240之下
+    # 的空頭排列時，這個區間本身不成立，條件自然不滿足、不會觸發。
+    #
+    # 跟min60_warning_zone（20/60MA）的提示可以同時出現，這是刻意的：
+    # 依使用者2026-12-09的說明，20MA＝短線、60MA＝波段、240MA＝長線，
+    # 三層分屬不同天期，同時出現是「短中長都轉弱」的正確描述，不是互相
+    # 矛盾的指示。
+    #
+    # ⚠️ 還沒backtest驗證過實際預測力，先只附加caveats提示，不計入
+    # ma_bias、不影響conclusion——跟min60_warning_zone/min60_turtle_
+    # confirm/weekly_kd_golden_cross走同一套流程，驗證過才考慮納入評分。
+    # 回測檔：test_min60_long_term_zone_backtest.py
+    enabled: true
+
   macd:
     divergence_lookback: 20              # 頂背離偵測回看根數
     dif_above_zero_bonus: 1              # DIF在零軸之上

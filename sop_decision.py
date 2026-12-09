@@ -440,6 +440,39 @@ def _step2_60min_warning_zone(df: pd.DataFrame, tf: str, latest: pd.Series,
 
 
 # ------------------------------------------------------------------
+# Step 2 附則（僅60分線適用）：60分MA120~MA240長線多空區間的下跌方向。
+# MA240是60分的核心多空線（KEY_MA，約一年平均成本），跟MA120組成長線
+# 多空區間。既有規則只做了上漲方向（_step2_60min_turtle_confirm），下跌
+# 方向只有「實質跌破MA240」會被key_ma_down_veto抓到，中間那段「已經跌進
+# 區間、但240MA還沒破」沒有任何提示——這條補那一段。
+# 跌破MA240之後刻意閉嘴（交給KEY_MA的硬否決，避免兩條講同一件事），
+# 詳見sop_rules.yaml indicators.min60_long_term_zone的註解。
+# caveat-only：不計入ma_bias、不影響conclusion，待回測驗證
+# （test_min60_long_term_zone_backtest.py）。
+# ------------------------------------------------------------------
+def _step2_60min_long_term_zone(df: pd.DataFrame, tf: str, latest: pd.Series,
+                                 caveats: List[str]) -> None:
+    cfg = RULES["indicators"].get("min60_long_term_zone", {})
+    if tf != "60分" or not cfg.get("enabled", True):
+        return
+
+    close = latest.get("close")
+    ma120, ma240 = latest.get("MA120"), latest.get("MA240")
+    if pd.isna(close) or pd.isna(ma120) or pd.isna(ma240):
+        return
+
+    # MA120在MA240之下（空頭排列）時這個區間不成立，條件自然不滿足。
+    if not (ma240 <= close < ma120):
+        return
+
+    caveats.append(
+        "⚠️ 60分已跌破120MA、進入120MA~240MA長線多空區間："
+        "240MA是60分的核心多空線（約一年平均成本），實質跌破屬於非常危險"
+        "的訊號，目前尚未破，視為長線最後防線"
+    )
+
+
+# ------------------------------------------------------------------
 # 簡化版頂背離偵測：近期股價創高，但 MACD 柱狀圖高點未同步創高。
 # 這是簡化偵測，非教科書式嚴謹型態辨識，僅供參考。
 # ------------------------------------------------------------------
@@ -1841,6 +1874,7 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str) -> Verdict:
     ma_bias += _step2_weekly_kd_golden_cross(df, tf, latest, reasons)
     ma_bias += _step2_60min_turtle_confirm(df, tf, latest, reasons)
     _step2_60min_warning_zone(df, tf, latest, caveats)
+    _step2_60min_long_term_zone(df, tf, latest, caveats)
     macd_bias, dead_cross, macd_bearish_divergence = _step3_macd(df, latest, reasons, caveats)
     # KD(36,5,5) Double Check：只適用日/60分/5分，週線維持既有KD(9,3,3)
     # 規則不變（見sop_rules.yaml kd365區塊註解）
