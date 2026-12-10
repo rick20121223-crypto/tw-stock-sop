@@ -31,12 +31,20 @@ class TestPendingGate:
     def test_缺的參數清單有列出來且不含已決定的值(self):
         trial_missing = sd.collect_pending_entry_params("trial")
         assert "trial.failure_exit" in trial_missing
-        assert "trial.timeframes.short_term_account" in trial_missing
-        # 2026-12-10結案的兩題不該再出現在缺的清單裡：
-        #   crash_definition  → 老師沒有這個參數＋使用者決定不設深度門檻
-        #   stand_above_20ma  → 老師沒有固定根數，改成四條件組合
-        assert not any("crash_definition" in m for m in trial_missing)
-        assert not any("stand_above_20ma" in m for m in trial_missing)
+        # 刻意不再斷言「某個特定參數仍在缺漏清單裡」——2026-12-10一天內就有
+        # 三題結案，每次都害這條測試紅一次。改成結構性斷言：清單不能是空的、
+        # 而且每一項都必須落在該規則宣告的依賴範圍內（trial 自己、sizing的
+        # trial_pct、ma_naming、ma_projection_bars），這才是這條測試真正要
+        # 鎖的東西。
+        assert trial_missing, "trial 還沒全部填齊，清單不該是空的"
+        allowed_prefixes = ("trial.", "sizing.trial_pct", "ma_naming.", "ma_projection_bars")
+        for m in trial_missing:
+            assert m.startswith(allowed_prefixes), f"{m} 不在 trial 宣告的依賴範圍內"
+        # 已經結案的題目不該再出現（老師回答或使用者決定過的）：
+        for resolved in ("crash_definition", "stand_above_20ma", "short_term_account",
+                          "min5_240_300_zone"):
+            assert not any(resolved in m for m in trial_missing), \
+                f"{resolved} 已結案，不該還在缺漏清單裡"
         # 扣抵（2026-12-09老師說明）：原本的角度門檻參數已移除，改用共用的
         # ma_projection_bars，trial/add_position 兩條都依賴它
         assert "ma_projection_bars" in trial_missing
