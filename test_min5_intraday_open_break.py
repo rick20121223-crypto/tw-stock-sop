@@ -20,7 +20,11 @@ import pandas as pd
 from sop_decision import RULES, evaluate_timeframe
 from stock_core import calc_intraday_day_open, run_all_indicators
 
-KEYWORD = "跌破當日開盤價"
+# 關鍵字要能跟**多方版**那條區分開：intraday_open_recovery 的提示文字是
+# 「盤中曾跌破當日開盤價…後站回之上」，也含「跌破當日開盤價」這幾個字，
+# 用那個當濾網會把多方提示也抓進來（這個撞車踩過一次）。空方版的措辭是
+# 「收盤跌破當日開盤價」，用這個才唯一。
+KEYWORD = "收盤跌破當日開盤價"
 
 
 BARS_PER_SESSION = 54   # 台股5分K一天約54根（09:00~13:30）

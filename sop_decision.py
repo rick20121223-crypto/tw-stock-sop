@@ -484,6 +484,70 @@ def _step2_60min_turtle_confirm(df: pd.DataFrame, tf: str, latest: pd.Series,
 
 
 # ------------------------------------------------------------------
+# 多方鏡像之一（分K）：盤中跌破當日開盤價後站回之上
+# 2026-12-10新增。老師：「盤中跌破開盤價後迅速拉回並站穩開盤價之上，就代表
+# 當天多方開始接手」。既有的今開轉折只有空方版（open_reversal_caveat），
+# 試單要用的是這個多方版。caveat-only，詳見 sop_rules.yaml
+# indicators.intraday_open_recovery。
+# ------------------------------------------------------------------
+def _step2_intraday_open_recovery(df: pd.DataFrame, tf: str, latest: pd.Series,
+                                   caveats: List[str]) -> None:
+    cfg = RULES["indicators"].get("intraday_open_recovery", {})
+    if tf not in cfg.get("applicable_timeframes", []) or not cfg.get("enabled", False):
+        return
+
+    day_open, day_low, close = latest.get("當日開盤"), latest.get("當日最低"), latest.get("close")
+    if any(pd.isna(v) for v in (day_open, day_low, close)):
+        return
+    # ①當日曾跌破開盤價 ②目前收盤站回開盤價之上
+    if not (float(day_low) < float(day_open) and float(close) >= float(day_open)):
+        return
+
+    caveats.append(
+        f"📈 {tf}盤中曾跌破當日開盤價（{round(float(day_open), 2)}）後站回之上："
+        "依但丁老師課程，這代表當天多方開始接手；仍須搭配上方壓力與長天期"
+        "支撐一起看，不單獨構成進場依據"
+    )
+
+
+# ------------------------------------------------------------------
+# 多方鏡像之二（僅60分線）：MTM 在零軸之下「剛」黃金交叉自己的均線
+# 2026-12-10新增。老師：「急殺出現極端低檔、60分線MTM率先勾頭轉多時，就是
+# 重要的領先訊號」，而MTM判法是黃線向上黃金交叉藍線。_step5_mtm 只做翻空
+# 示警、沒有翻多確認，這條補那一半。
+# 操作化用「事件＋位置過濾」（剛交叉 + 零軸之下），刻意不用「維持在某個
+# 位置」——見 sop_rules.yaml indicators.mtm_low_golden_cross 的註解與
+# mtm.cross_mode 那次的失敗紀錄。
+# ------------------------------------------------------------------
+def _step5_mtm_low_golden_cross(df: pd.DataFrame, tf: str, latest: pd.Series,
+                                 caveats: List[str]) -> None:
+    cfg = RULES["indicators"].get("mtm_low_golden_cross", {})
+    if tf not in cfg.get("applicable_timeframes", ["60分"]) or not cfg.get("enabled", False):
+        return
+    if len(df) < 2 or "MTM_MA" not in df.columns:
+        return
+
+    prev = df.iloc[-2]
+    mtm, mtm_ma = latest.get("MTM"), latest.get("MTM_MA")
+    prev_mtm, prev_mtm_ma = prev.get("MTM"), prev.get("MTM_MA")
+    if any(pd.isna(v) for v in (mtm, mtm_ma, prev_mtm, prev_mtm_ma)):
+        return
+
+    just_crossed = prev_mtm < prev_mtm_ma and mtm >= mtm_ma
+    if not just_crossed:
+        return
+    if cfg.get("require_below_zero", True) and not mtm < 0:
+        return
+
+    where = "零軸之下（極端低檔）" if mtm < 0 else "零軸之上"
+    caveats.append(
+        f"📈 60分MTM黃線在{where}剛向上黃金交叉藍線："
+        "依但丁老師課程，這是急殺後的領先轉折訊號，仍須與CCI低檔勾頭做"
+        "Double Check、且確認價格沒有再破底，不單獨構成進場依據"
+    )
+
+
+# ------------------------------------------------------------------
 # Step 2 附則（僅5分線適用）：收破當日開盤價＋同時跌破5分20MA
 # 2026-12-10依使用者提供的課程內容新增。老師：「當日四關價（開盤價）優先：
 # 只要四關價破了、且5分20MA也守不住，就可以提前預判價格會往下找240~300MA，
@@ -2026,6 +2090,9 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str) -> Verdict:
     _step2_60min_warning_zone(df, tf, latest, caveats)
     _step2_60min_long_term_zone(df, tf, latest, caveats)
     _step2_min5_intraday_open_break(df, tf, latest, caveats)
+    # 2026-12-10新增的兩條多方鏡像（都是caveat-only，不單獨構成進場依據）
+    _step2_intraday_open_recovery(df, tf, latest, caveats)
+    _step5_mtm_low_golden_cross(df, tf, latest, caveats)
     macd_bias, dead_cross, macd_bearish_divergence = _step3_macd(df, latest, reasons, caveats)
     # KD(36,5,5) Double Check：只適用日/60分/5分，週線維持既有KD(9,3,3)
     # 規則不變（見sop_rules.yaml kd365區塊註解）

@@ -308,7 +308,12 @@ def get_intraday_data(symbol: str, timeframe: str, fugle_api_key: str,
 # 只在分K（60分/5分）計算；日線/週線不需要（那裡的open本身就是當日開盤）。
 # ------------------------------------------------------------------
 def calc_intraday_day_open(df: pd.DataFrame) -> pd.DataFrame:
-    """為分K序列加上「當日開盤」欄位（同一交易日第一根K棒的open）。
+    """為分K序列加上「當日開盤」與「當日最低」欄位。
+    當日開盤＝同一交易日第一根K棒的open；當日最低＝同一交易日**累積到這根
+    為止**的最低價（cummin）。
+    ⚠️ 當日最低刻意用 cummin 而不是整天的 min：整天的 min 會把當天稍後才
+    發生的低點算進來，在逐根回測時就是偷看未來（look-ahead bias）。cummin
+    在每一根上的值，就是那一刻真正已知的當日最低。
     date 無法解析成時間戳時不加欄位，呼叫端用 .get() 取值自然會是 None。"""
     df = df.copy()
     if "date" not in df.columns or df.empty:
@@ -318,6 +323,7 @@ def calc_intraday_day_open(df: pd.DataFrame) -> pd.DataFrame:
         return df
     trading_day = stamps.dt.tz_convert("Asia/Taipei").dt.date
     df["當日開盤"] = df.groupby(trading_day)["open"].transform("first")
+    df["當日最低"] = df.groupby(trading_day)["min"].cummin()
     return df
 
 
