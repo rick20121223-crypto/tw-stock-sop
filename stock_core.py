@@ -386,6 +386,66 @@ def ma_slope(df: pd.DataFrame, ma_col: str, lookback: int = 3) -> str:
 
 
 # ------------------------------------------------------------------
+# 均線三態序列：這條均線是否走完「下彎 → 平緩 → 上揚」？
+# ------------------------------------------------------------------
+# 2026-12-10新增。ma_slope() 只比兩個點（現在 vs lookback根前），回傳三態但
+# **不驗證序列**——「剛從下彎直接跳到上揚」跟「走完三態才上揚」在它眼裡完全
+# 一樣。而老師明確說看斜率不能只「近看」幾根就以為要翻揚，必須「遠看」確認
+# 均線先經歷「測試 → 平緩 → 再扭上去」的過程（見 sop_rules.yaml 的
+# entry_rules.ma_projection_bars 與 add_position.first_gen_ma (b)③ 結案說明）。
+#
+# ⚠️ 目前沒有任何規則呼叫它——那兩條規則本身還是pending。這是前置，跟補算
+# 日線/5分MA60 同一個性質：先把能力做出來，規則填齊時才不用連帶改這裡。
+# ------------------------------------------------------------------
+def ma_slope_state_series(df: pd.DataFrame, ma_col: str, lookback: int = 3) -> pd.Series:
+    """逐根回傳均線斜率三態（"上揚"／"下彎"／"走平"），資料不足處為 None。
+
+    門檻算法刻意跟 ma_slope() 一致（近期視窗平均絕對值 × 0.001），這樣同一
+    根K棒上兩個函式不會給出矛盾的答案。
+    """
+    if ma_col not in df.columns:
+        return pd.Series([None] * len(df), index=df.index, dtype=object)
+    ma = df[ma_col]
+    diff = ma - ma.shift(lookback)
+    scale_window = max(lookback + 1, 20)
+    threshold = ma.abs().rolling(window=scale_window, min_periods=1).mean() * 0.001
+    out = pd.Series([None] * len(df), index=df.index, dtype=object)
+    valid = diff.notna() & threshold.notna()
+    out[valid & (diff > threshold)] = "上揚"
+    out[valid & (diff < -threshold)] = "下彎"
+    out[valid & (diff <= threshold) & (diff >= -threshold)] = "走平"
+    return out
+
+
+def ma_turned_up_through_flat(df: pd.DataFrame, ma_col: str, lookback: int = 3,
+                               window: int = 20) -> bool:
+    """最近 window 根內，這條均線是否**走完**「下彎 → 平緩 → 上揚」？
+
+    條件：目前是上揚，往回走找得到走平段，再往回找得到下彎段——三個階段
+    必須按這個順序出現。只要其中一段找不到就回 False，代表那個「上揚」還
+    沒有走完老師說的三態過程、不能當真。
+
+    window 預設20根：要「遠看」才看得出三態，近看幾根本來就是這條函式要
+    擋掉的東西。這個數字不是老師給的（老師沒給根數，見 ma_projection_bars
+    結案說明），是本repo取的觀察窗，必要時由呼叫端覆寫。
+    """
+    states = ma_slope_state_series(df, ma_col, lookback=lookback)
+    recent = [x for x in states.tail(window).tolist() if x is not None]
+    if not recent or recent[-1] != "上揚":
+        return False
+
+    i = len(recent) - 1
+    while i >= 0 and recent[i] == "上揚":        # 目前這段上揚
+        i -= 1
+    if i < 0 or recent[i] != "走平":              # 上揚之前必須先走平
+        return False
+    while i >= 0 and recent[i] == "走平":        # 整段走平
+        i -= 1
+    return i >= 0 and recent[i] == "下彎"         # 走平之前必須先下彎
+
+
+
+# ------------------------------------------------------------------
 # 4. MTM
 # ------------------------------------------------------------------
 def calc_mtm(df: pd.DataFrame, period: int = 10, ma_period: int = 10) -> pd.DataFrame:
