@@ -107,7 +107,12 @@ def build_markdown(entry_rules: dict, pending_questions=None) -> str:
             name = path.split(".", 1)[1] if "." in path else path
             out += [f"- **{name}**", f"  - {question}", ""]
 
-    for item in entry_rules.get("resolved") or []:
+    # 兩個來源的 resolved 併在同一節：entry_rules 的（參數閘門那批）跟
+    # pending_questions 的（既有規則語意那批），對讀者來說都是「已經問過、
+    # 不用再問」，分兩節反而要翻兩個地方。
+    all_resolved = list(entry_rules.get("resolved") or []) + \
+        list((pending_questions or {}).get("resolved") or [])
+    for item in all_resolved:
         if out[-1] != "":
             out.append("")
         if "## 已確認、不用再問的（供對照，避免重複問）" not in out:
