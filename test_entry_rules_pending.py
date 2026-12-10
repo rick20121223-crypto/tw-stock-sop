@@ -30,8 +30,11 @@ class TestPendingGate:
 
     def test_缺的參數清單有列出來且不含已決定的值(self):
         trial_missing = sd.collect_pending_entry_params("trial")
-        assert "trial.crash_definition" in trial_missing
         assert "trial.failure_exit" in trial_missing
+        assert "trial.stand_above_20ma" in trial_missing
+        # crash_definition 2026-12-10結案（老師沒有這個參數＋使用者決定不設
+        # 深度門檻，value="structural_only"），所以不該再出現在缺的清單裡
+        assert not any("crash_definition" in m for m in trial_missing)
         # 扣抵（2026-12-09老師說明）：原本的角度門檻參數已移除，改用共用的
         # ma_projection_bars，trial/add_position 兩條都依賴它
         assert "ma_projection_bars" in trial_missing
@@ -62,7 +65,8 @@ class TestPendingGate:
         assert len(messages) == 2
         assert any(m.startswith("試單｜規則待確認：缺 ") for m in messages)
         assert any(m.startswith("加碼｜規則待確認：缺 ") for m in messages)
-        assert all("crash_definition" in m or "first_gen_ma" in m for m in messages)
+        # crash_definition 已結案，改用兩條規則各自還缺的代表性參數
+        assert all("failure_exit" in m or "first_gen_ma" in m for m in messages)
 
     def test_參數填齊後閘門放行(self, monkeypatch):
         rules = copy.deepcopy(sd.RULES)
