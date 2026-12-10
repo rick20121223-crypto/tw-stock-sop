@@ -71,8 +71,10 @@ def test_pending_questions_有列出來且不計入合計():
     entry_total = len(epq.walk_pending(rules["entry_rules"], ""))
     assert f"合計還缺 {entry_total} 項" in md, "pending_questions 被誤算進閘門計數"
 
+    # pending_questions 可以合法地全部結案（2026-12-10就發生了，兩題都答完、
+    # existing_rules 變成空的）。空的時候只要驗「沒有被誤算進合計」就夠，
+    # 不該硬要求它永遠有題目。
     pending = epq.walk_pending(pq, "")
-    assert pending, "pending_questions 不該是空的"
     for path, todo in pending:
         name = path.split(".", 1)[1] if "." in path else path
         assert f"**{name}**" in md, f"{path} 沒有出現在導出的清單裡（EXTRA_SECTIONS 漏了？）"
