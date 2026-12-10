@@ -293,17 +293,37 @@ def _limit_up_reversal_caveat(detail: Optional[dict], df: pd.DataFrame, tf: str,
         )
         return
 
-    msg = (f"⚠️ 漲停打開又跌破今開（盤中最高漲幅{intraday}%、收盤{close_pct}%、"
-           f"且收在今開{round(detail['open'], 2)}之下）：依但丁老師課程，這是獲利先撤退"
-           "的情境，不要在壓力下凹單")
-
+    # 生死線是否在上方壓制（＝課程聯茂案例的條件）。2026-12-10回測顯示這
+    # 才是唯一真正偏空的那組，所以預設把它當第二級的必要條件，見
+    # sop_rules.yaml indicators.limit_up_reversal 的回測數字與開關說明。
     key_col = KEY_MA.get(tf)
+    key_ma_presses = False
     if key_col and key_col in latest.index and pd.notna(latest.get(key_col)):
         slope_lookback = RULES["indicators"]["ma_slope"]["lookback"]
-        if ma_slope(df, key_col, lookback=slope_lookback) == "下彎" \
-                and latest["close"] < latest[key_col]:
-            msg += (f"。而且上方還有下彎的{key_col}壓制（＝課程聯茂案例的條件），"
-                    "該案例是盤中果斷減碼七到八成、只留兩成")
+        key_ma_presses = bool(
+            ma_slope(df, key_col, lookback=slope_lookback) == "下彎"
+            and latest["close"] < latest[key_col])
+
+    broke_open_text = (f"⚠️ 漲停打開又跌破今開（盤中最高漲幅{intraday}%、"
+                       f"收盤{close_pct}%、且收在今開{round(detail['open'], 2)}之下）：")
+
+    cfg = RULES["indicators"].get("limit_up_reversal", {})
+    if cfg.get("level2_requires_key_ma_press", True) and not key_ma_presses:
+        # 收破今開但上方沒有生死線壓制：回測顯示這種跟「只是打開」幾乎沒
+        # 差別（20日+8.40% vs +7.72%、下跌比例同為42.9%），所以不升第二級，
+        # 只照實陳述、不下「獲利先撤退」那種指示。
+        caveats.append(
+            broke_open_text
+            + "不過上方沒有下彎生死線壓制。2026-12-10回測顯示這種情況之後的"
+              "表現跟「只是漲停打開」幾乎沒差別，所以只做紀錄，不視為減碼訊號"
+        )
+        return
+
+    msg = broke_open_text + "依但丁老師課程，這是獲利先撤退的情境，不要在壓力下凹單"
+    if key_ma_presses:
+        msg += (f"。而且上方還有下彎的{key_col}壓制（＝課程聯茂案例的條件，"
+                "也是回測裡唯一真正偏空的那組：5日-3.73%／10日-5.10%），"
+                "該案例是盤中果斷減碼七到八成、只留兩成")
     caveats.append(msg)
 
 

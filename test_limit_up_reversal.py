@@ -59,16 +59,36 @@ def test_level1_opened_but_closed_above_open():
     print("✅ 漲停打開但收盤守住今開 → 第一級：", hits[0])
 
 
-def test_level2_opened_and_broke_open():
-    """漲停打開＋收盤跌破今開 → 第二級（獲利先撤退的情境）。"""
+def test_broke_open_without_key_ma_press_is_not_level2():
+    """漲停打開＋收破今開，但上方沒有生死線壓制 → 只做紀錄，不升第二級。
+    2026-12-10回測：這種情況之後的表現跟「只是打開」幾乎沒差別（20日
+    +8.40% vs +7.72%、下跌比例同為42.9%），所以不該下減碼指示。"""
     df = _build_df(last_open=0.06, last_high=0.10, last_close=0.01)
+    latest = df.iloc[-1]
+    assert latest["close"] >= latest["MA35"], "這個案例收盤應該還在MA35之上"
     hits = _hits(df)
-    assert len(hits) == 1 and "又跌破今開" in hits[0], f"預期第二級，實際={hits}"
-    print("✅ 漲停打開又收破今開 → 第二級：", hits[0])
+    assert len(hits) == 1 and "又跌破今開" in hits[0], f"預期要提到收破今開，實際={hits}"
+    assert "只做紀錄" in hits[0] and "獲利先撤退" not in hits[0], \
+        f"沒有生死線壓制時不該下減碼指示：{hits[0]}"
+    print("✅ 收破今開但無生死線壓制 → 只做紀錄：", hits[0])
+
+
+def test_level2_requires_key_ma_press_switch_off():
+    """把 level2_requires_key_ma_press 關掉 → 退回2026-12-10之前的行為
+    （只要打開＋收破今開就升第二級），供對照用。"""
+    df = _build_df(last_open=0.06, last_high=0.10, last_close=0.01)
+    RULES["indicators"]["limit_up_reversal"]["level2_requires_key_ma_press"] = False
+    try:
+        hits = _hits(df)
+        assert len(hits) == 1 and "獲利先撤退" in hits[0], f"預期退回第二級，實際={hits}"
+        print("✅ 關掉閘門後，正確退回舊行為：", hits[0])
+    finally:
+        RULES["indicators"]["limit_up_reversal"]["level2_requires_key_ma_press"] = True
 
 
 def test_level2_mentions_lianmao_case_when_key_ma_presses():
-    """第二級＋生死線下彎且收盤在線下 → 文字要點出聯茂案例的砍七到八成。"""
+    """生死線下彎且收盤在線下 → 這才是第二級（2026-12-10起的唯一入口），
+    文字要點出聯茂案例的砍七到八成。"""
     df = _build_df(last_open=0.06, last_high=0.10, last_close=0.01, ma35_down=True)
     latest = df.iloc[-1]
     assert latest["close"] < latest["MA35"], "這個案例收盤應該在MA35之下"
@@ -118,7 +138,8 @@ def test_does_not_affect_conclusion_or_score():
 
 if __name__ == "__main__":
     test_level1_opened_but_closed_above_open()
-    test_level2_opened_and_broke_open()
+    test_broke_open_without_key_ma_press_is_not_level2()
+    test_level2_requires_key_ma_press_switch_off()
     test_level2_mentions_lianmao_case_when_key_ma_presses()
     test_locked_limit_up_stays_silent()
     test_big_rally_below_threshold_stays_silent()
