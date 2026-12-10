@@ -734,6 +734,11 @@ entry_rules:
       answer: "使用者決定採「兩個條件並存」的讀法：①60分的多空線20MA斜率必須向上（必要條件）；②但不充分——上方若還有一條更大的均線正在下壓，一律不加碼。20MA負責定方向、大均線保有最高裁決權，兩者用途不同所以不互相矛盾。"
       implication: "add_position 的硬性否決要實作成兩個條件的AND，不是讀一個固定欄名。條件①的均線在60分是MA20（日線／週線／5分尚未指定）；條件②的掃描清單與「壓制」怎麼判定仍待確認，見 add_position.first_gen_ma 的 todo。"
       source: "⚠️ 使用者決定（2026-12-09），不是老師對這條規則的原話"
+    - date: "2026-12-10"
+      question: "「急殺超跌」怎麼判定？（原本以為是「自近期高點回落幾%＋觀察幾天」這種單一門檻）"
+      answer: "不是單看跌幾根黑K或跌幾%，而是三個維度同時確認：①價格與乖離（乖離急劇拉大、價格腰斬/六折/四折、市場過度恐慌，但「離均線很遠」不等於可以摸底）②結構與支撐（回測日線120MA／週線35MA／左側平台前波頸線、破關卡後迅速拉回的洗盤、打出兩隻腳未破）③指標與當日之勢（60分MTM極端低檔勾頭、CCI殺入-100~-200與MTM互相Double Check、MACD零軸下很遠、5分線先站穩20MA、今開定當日之勢）。"
+      implication: "trial 規則要做的是「組合既有偵測」而不是新寫一套急殺定義——維度二幾乎全部已有實作（_detect_ma120_second_leg／週線35MA打底規則／left_side_platform／_detect_washout_recovery／_detect_platform_second_leg），維度一的乖離鐵律與維度三的MTM/CCI/MACD/5分20MA也都有。crash_definition 因此從「填一個%」改成只剩兩個數字要問（深度回撤門檻與觀察期、MTM+CCI的Double Check組合條件），見該參數的todo。唯一完全沒有的是「跌破今開後迅速拉回站穩」的多方版今開轉折（空方版已有open_reversal_caveat），可對稱寫但要回測。"
+      source: "老師說明整理（2026-12-10使用者提供的課程內容，尚待逐條對原文）"
 
   # ----------------------------------------------------------------
   # 試單（第一次進場）
@@ -750,11 +755,47 @@ entry_rules:
     crash_definition:
       value: null
       status: pending
-      todo: "問老師：「急殺超跌」怎麼判定？自近期高點回落幾%＋觀察期間幾個交易日，還是用別的條件（連續長黑根數／跌破N日新低／乖離率超過門檻）？"
+      todo: "問老師：「急殺超跌」的判定已確認是三維度同時確認（見下方2026-12-10整理），結構不用再問。剩下兩個數字還缺：(a)維度一的「腰斬／打六折／打四折」要用自近期高點回落幾%當門檻、觀察期間幾個交易日？老師舉的例子是-40%~-60%（5000→3000、1000→400），跟本repo現有參考值CRASH_THRESHOLD=-0.15差一倍以上，不能直接套。(b)維度三的「MTM＋CCI同時在極端低檔勾頭才算Double Check確認」具體條件是什麼（CCI要真的向上交叉±100還是只要勾頭？MTM要連續幾根翻正？兩者要同一根K棒嗎）？"
+      # 2026-12-10 老師說明整理（使用者提供）：「急殺超跌」不是單看跌幾根
+      # 黑K或跌幾%，是三個維度同時確認——
+      #   維度一 價格與乖離：短線乖離急劇拉大、價格嚴重打折（腰斬/六折/
+      #     四折）、市場過度恐慌。⚠️老師特別提醒：「離均線很遠」不等於可以
+      #     馬上摸底，沒有止跌打底訊號時那只代表上方毫無均線保護。
+      #   維度二 結構與支撐：急殺回測到日線120MA（半年線）、週線35MA、左側
+      #     歷史平台／前波頸線；或主力「破整數關卡／破平台後迅速拉回」的
+      #     洗盤；以及「打出兩隻腳未破」（隔天回測沒破前一天低點）。
+      #   維度三 指標與當日之勢：60分MTM在極端低檔率先勾頭（MTM絕不能用於
+      #     中繼段）、CCI殺入-100~-200準備向上交叉與MTM互相Double Check
+      #     （但極弱勢盤會無限鈍化，不可單看CCI進負值就接）、MACD在零軸下
+      #     很遠、5分線先站穩20MA、以及今開定當日之勢（急殺隔天開低沒再
+      #     破低，或跌破開盤價後迅速拉回站穩開盤價之上）。
+      #
+      # ★ 重要：維度二幾乎**全部已經有對應規則**，所以 trial 要做的是「組合
+      # 既有偵測」，不是新寫一套急殺定義（避免規則來源分裂）：
+      #   日線120MA第二隻腳 → sop_decision._detect_ma120_second_leg()
+      #                        ／special_notes.ma120_second_leg_hint
+      #   週線35MA打底回升   → test_weekly_ma35_washout_recovery_buy(_v2).py
+      #                        驗證過的規則
+      #   左側平台／前波頸線 → indicators.left_side_platform（含W底頸線與
+      #                        2026-12-07新增的未回補缺口）
+      #   破平台後迅速拉回   → sop_decision._detect_washout_recovery()（夾起單）
+      #   兩隻腳未破         → sop_decision._detect_platform_second_leg()
+      # 維度一的乖離鐵律也已經有：indicators.deviation_threshold ＋
+      # watch_rules.extreme_deviation_downgrade，而老師那個⚠️正好再次確認
+      # 2026-12-09已結案的那題（見 entry_rules.resolved 第一筆），兩邊一致。
+      # 維度三除了「MTM＋CCI的Double Check組合條件」(見todo的(b))之外也都有：
+      #   MTM不能用於中繼段 → indicators.mtm.suppress_during_consolidation
+      #   CCI極端低檔       → indicators.cci.extreme_threshold=200
+      #   MACD零軸之下      → indicators.macd.dif_below_zero_penalty
+      #   5分20MA           → stock_core.FAST_MA["5分"]（並見 stand_above_20ma）
+      #
+      # ⚠️ 唯一完全沒有的偵測：「跌破今開後迅速拉回並站穩開盤價之上」這個
+      # **多方版**的今開轉折。repo目前只有空方版（four_key_prices.
+      # open_reversal_caveat：開高走低＋爆量＋收破今開）。多方版可以對稱地
+      # 寫，但要回測驗證，2026-12-10評估認為值得做、排在現有回測之後。
       # 參考數字（**不是老師給的，不要直接填進 value**）：
       # test_scaled_entry_crash.py 回測分批建倉時用 CRASH_THRESHOLD = -0.15
-      # （收盤自近期高點回落15%）當觸發；本檔 indicators.deviation_threshold
-      # 也有現成的乖離門檻（日0.20／60分0.10）可以當另一種操作化方向。
+      # （收盤自近期高點回落15%），遠淺於老師舉的-40%~-60%。
 
     # 「由陡降轉為平緩」不需要角度門檻——2026-12-09的老師說明整理指出，他
     # 是用「扣抵」心算（見 entry_rules.ma_projection_bars 上方的推導），所以
@@ -770,6 +811,10 @@ entry_rules:
       # 反彈上去收盤一直收不過去」才算實質重壓），而且要同時滿足「均線
       # 角度不再向下壓迫」這個條件（＝扣抵已經翻正，見ma_projection_bars）。
       # 剩下的只有根數。
+      # 2026-12-10補充（老師說明整理，使用者提供）：講急殺超跌那段明確指出
+      # 「短線要搶反彈，**5分線**必須先站穩20MA，再去挑戰上方的壓力」——所以
+      # 「哪個週期的20MA」這層也有答案了（5分線，對應stock_core.FAST_MA
+      # ["5分"]="MA20"）。仍然沒回答的只有根數，所以這題維持pending。
 
     timeframes:
       short_term_account:
