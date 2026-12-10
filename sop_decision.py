@@ -2315,7 +2315,14 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str) -> Verdict:
         suggested_exposure = 0
     elif volume_bear_confirm_partial or kd365_macd_double_bear:
         suggested_exposure = 30
-    elif caution_only or leading_indicator_exit_alert or kd365_cross_down or kd365_bearish_divergence:
+    elif caution_only or leading_indicator_exit_alert or kd365_cross_down \
+            or (kd365_bearish_divergence
+                and exposure_cfg.get("kd365_divergence_triggers_50", False)):
+        # 2026-12-10：kd365_bearish_divergence 預設**不再**單獨觸發50%——兩份
+        # 回測（多頭24個月、空頭段48個月）都顯示它比baseline更偏多，不是偏空
+        # 訊號。開關見 sop_rules.yaml exposure_rules.kd365_divergence_triggers_50
+        # 的數字與理由。其餘三個觸發來源不動（50%那一階整體是有效的，鑑別力
+        # 主要來自 caution_only＝MACD頂背離）。
         suggested_exposure = 50
     elif conclusion == "觀望" and not key_ma_down_veto:
         suggested_exposure = exposure_cfg.get("watch_support_held", 70)

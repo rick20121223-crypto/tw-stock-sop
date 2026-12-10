@@ -8,8 +8,12 @@
    符合「有明確結論就該有明確曝險建議」的不變量：conclusion是買進/加碼/
    賣出減碼(不是觀望)時，suggested_exposure不該是None——
    注意：這裡刻意不assert「買進/加碼一定等於100」，因為
-   kd365_bearish_divergence是獨立訊號、不會否決conclusion，所以conclusion
-   ="加碼"但suggested_exposure因為KD365示警而降到50是合法、刻意的設計
+   kd365_cross_down/caution_only等是獨立訊號、不會否決conclusion，所以
+   conclusion="加碼"但suggested_exposure因為示警而降到50是合法、刻意的設計
+   ⚠️ 2026-12-10起 kd365_bearish_divergence **不再**單獨觸發50%（兩份回測在
+   多頭與空頭段都顯示它比baseline更偏多，不是偏空訊號），見 sop_rules.yaml
+   exposure_rules.kd365_divergence_triggers_50。本檔的斷言只檢查曝險值落在
+   合法集合內，所以不受影響，但舊的舉例會誤導，故一併更新。
    （曝險建議本來就是比conclusion更謹慎的獨立風險層，不是conclusion的
    另一種編碼方式）。
 3. combine_timeframes()的detail[tf]字典有"建議曝險"鍵。
