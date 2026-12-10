@@ -42,13 +42,15 @@ class TestPendingGate:
             assert m.startswith(allowed_prefixes), f"{m} 不在 trial 宣告的依賴範圍內"
         # 已經結案的題目不該再出現（老師回答或使用者決定過的）：
         for resolved in ("crash_definition", "stand_above_20ma", "short_term_account",
-                          "min5_240_300_zone", "failure_exit"):
+                          "min5_240_300_zone", "failure_exit", "trial_pct"):
             assert not any(resolved in m for m in trial_missing), \
                 f"{resolved} 已結案，不該還在缺漏清單裡"
         # 扣抵（2026-12-09老師說明）：原本的角度門檻參數已移除，改用共用的
         # ma_projection_bars，trial/add_position 兩條都依賴它
         assert "ma_projection_bars" in trial_missing
-        assert "sizing.trial_pct" in trial_missing
+        # sizing.trial_pct 2026-12-10定案（value=0.05、分母=帳戶淨值，**repo的
+        # 決定**不是老師的數字），所以不再斷言它仍在缺漏清單裡——上面那個
+        # resolved 迴圈已經在鎖「它不該再出現」。
         assert "ma_naming.teacher_label_to_program" in trial_missing
         # allow_below_key_ma 是使用者已決定的值，不是pending，不該出現在缺的清單裡
         assert not any("allow_below_key_ma" in m for m in trial_missing)
