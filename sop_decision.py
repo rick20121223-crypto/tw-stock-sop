@@ -242,6 +242,72 @@ def _detect_open_reversal(df: pd.DataFrame, tf: str, latest: pd.Series) -> Optio
 
 
 # ------------------------------------------------------------------
+# 漲停打開又跌破（2026-12-10使用者提供的課程內容）
+# 老師：「一個漲停價會打開，其實是非常不好」。聯茂案例在上方還有下彎35MA
+# 壓制時出現這個型態，早上9點多就砍掉七到八成、只留兩成。
+# 漲停價用近似判定（見sop_rules.yaml indicators.limit_up_reversal註解說明
+# 為什麼不精算tick級距）。純偵測，不計分、不改結論；提示文字由
+# _limit_up_reversal_caveat()產生。抽成獨立函式讓回測檔能重用同一份條件。
+# ------------------------------------------------------------------
+def _detect_limit_up_reversal(df: pd.DataFrame, tf: str, latest: pd.Series) -> Optional[dict]:
+    """漲停打開時回傳細節dict（含是否同時收破今開），否則None。"""
+    cfg = RULES["indicators"].get("limit_up_reversal", {})
+    if not cfg.get("enabled", False):
+        return None
+    if tf not in cfg.get("applicable_timeframes", ["日"]):
+        return None
+
+    prev_close = latest.get("昨收")
+    today_open, today_high, close = latest.get("open"), latest.get("max"), latest.get("close")
+    if any(pd.isna(v) for v in (prev_close, today_open, today_high, close)):
+        return None
+    if not prev_close:
+        return None
+
+    intraday_pct = float(today_high) / float(prev_close) - 1
+    close_pct = float(close) / float(prev_close) - 1
+    if intraday_pct < cfg.get("intraday_pct", 0.095):
+        return None
+    # 收盤仍達漲停幅度＝鎖住沒打開，老師說這種先不急著賣，不該出聲
+    if close_pct >= cfg.get("close_locked_pct", 0.095):
+        return None
+
+    return {"intraday_pct": intraday_pct, "close_pct": close_pct,
+            "broke_open": bool(close < today_open),
+            "open": float(today_open), "high": float(today_high),
+            "close": float(close), "prev_close": float(prev_close)}
+
+
+def _limit_up_reversal_caveat(detail: Optional[dict], df: pd.DataFrame, tf: str,
+                               latest: pd.Series, caveats: List[str]) -> None:
+    if not detail:
+        return
+
+    intraday = round(detail["intraday_pct"] * 100, 1)
+    close_pct = round(detail["close_pct"] * 100, 1)
+    if not detail["broke_open"]:
+        caveats.append(
+            f"⚠️ 漲停打開（盤中最高漲幅{intraday}%、收盤只剩{close_pct}%）："
+            "依但丁老師課程，漲停價被打開本身就是非常不好的訊號，隔日開盤價"
+            "與量價表態是關鍵"
+        )
+        return
+
+    msg = (f"⚠️ 漲停打開又跌破今開（盤中最高漲幅{intraday}%、收盤{close_pct}%、"
+           f"且收在今開{round(detail['open'], 2)}之下）：依但丁老師課程，這是獲利先撤退"
+           "的情境，不要在壓力下凹單")
+
+    key_col = KEY_MA.get(tf)
+    if key_col and key_col in latest.index and pd.notna(latest.get(key_col)):
+        slope_lookback = RULES["indicators"]["ma_slope"]["lookback"]
+        if ma_slope(df, key_col, lookback=slope_lookback) == "下彎" \
+                and latest["close"] < latest[key_col]:
+            msg += (f"。而且上方還有下彎的{key_col}壓制（＝課程聯茂案例的條件），"
+                    "該案例是盤中果斷減碼七到八成、只留兩成")
+    caveats.append(msg)
+
+
+# ------------------------------------------------------------------
 # Step 2：均線（方向比價位重要；生死線下彎＋跌破＝硬否決買訊）
 # ------------------------------------------------------------------
 def _step2_ma(df: pd.DataFrame, tf: str, latest: pd.Series,
@@ -1928,6 +1994,10 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str) -> Verdict:
     # 是因為obv_bull_trap_suppress_bonus開關要能取消那1分OBV加分。
     open_reversal = _detect_open_reversal(df, tf, latest)
     _open_reversal_caveat(open_reversal, df, tf, latest, platform_support_levels, caveats)
+    # 2026-12-10新增：漲停打開又跌破（caveat-only，跟上面那條可以並存，
+    # 兩條指向同一個方向，見sop_rules.yaml indicators.limit_up_reversal註解）
+    _limit_up_reversal_caveat(_detect_limit_up_reversal(df, tf, latest),
+                               df, tf, latest, caveats)
     if _obv_bull_trap_caveat(open_reversal, volume_bias, caveats):
         obv_cfg = RULES["indicators"]["volume"]["obv_bull_trap_caveat"]
         if obv_cfg.get("obv_bull_trap_suppress_bonus", False):
