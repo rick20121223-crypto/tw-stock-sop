@@ -295,6 +295,33 @@ def get_intraday_data(symbol: str, timeframe: str, fugle_api_key: str,
 
 
 # ------------------------------------------------------------------
+# 2-0. 分K的「當日開盤價」
+# ------------------------------------------------------------------
+# 為什麼要單獨算：四關價的「今開」在日線上就是當天的open，但在分K序列上
+# df["open"] 是**那一根分K自己的**開盤價，「昨高/昨低」也只是前一根分K的
+# 高低——拿去當四關價完全是錯的值（這也是 four_key_prices.
+# applicable_timeframes 只有["日"]的原因，那個限制是正確的防護）。
+# 但但丁老師講5分線操作時明確說要「優先看當日四關價（今開）」，所以分K
+# 需要一個真正的當日開盤價。Fugle 回傳的 date 是完整時間戳
+# （2026-12-10T09:00:00.000+08:00），所以直接取「同一個交易日第一根分K的
+# open」就是當日開盤價，不需要跨週期把日線資料餵進來。
+# 只在分K（60分/5分）計算；日線/週線不需要（那裡的open本身就是當日開盤）。
+# ------------------------------------------------------------------
+def calc_intraday_day_open(df: pd.DataFrame) -> pd.DataFrame:
+    """為分K序列加上「當日開盤」欄位（同一交易日第一根K棒的open）。
+    date 無法解析成時間戳時不加欄位，呼叫端用 .get() 取值自然會是 None。"""
+    df = df.copy()
+    if "date" not in df.columns or df.empty:
+        return df
+    stamps = pd.to_datetime(df["date"], errors="coerce", utc=True)
+    if stamps.isna().all():
+        return df
+    trading_day = stamps.dt.tz_convert("Asia/Taipei").dt.date
+    df["當日開盤"] = df.groupby(trading_day)["open"].transform("first")
+    return df
+
+
+# ------------------------------------------------------------------
 # 2. 四關價
 # ------------------------------------------------------------------
 def calc_four_key_prices(df: pd.DataFrame) -> pd.DataFrame:
@@ -458,6 +485,9 @@ def run_all_indicators(df: pd.DataFrame, timeframe_label: str = "日") -> pd.Dat
     """
     tf = normalize_timeframe(timeframe_label)
     df = calc_four_key_prices(df)
+    if tf in ("60分", "5分"):
+        # 分K專用的真正「當日開盤價」，見 calc_intraday_day_open 的註解
+        df = calc_intraday_day_open(df)
     df = calc_ma(df, periods=TIMEFRAME_MA_PERIODS[tf])
     df = calc_mtm(df)
     df = calc_macd(df)

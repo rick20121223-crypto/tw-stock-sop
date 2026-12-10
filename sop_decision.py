@@ -484,6 +484,46 @@ def _step2_60min_turtle_confirm(df: pd.DataFrame, tf: str, latest: pd.Series,
 
 
 # ------------------------------------------------------------------
+# Step 2 附則（僅5分線適用）：收破當日開盤價＋同時跌破5分20MA
+# 2026-12-10依使用者提供的課程內容新增。老師：「當日四關價（開盤價）優先：
+# 只要四關價破了、且5分20MA也守不住，就可以提前預判價格會往下找240~300MA，
+# 不必硬扛」。兩個條件是「且」的關係。
+# 「當日開盤」欄位由 stock_core.calc_intraday_day_open() 算出（同一交易日
+# 第一根分K的open），不是 four_key_prices 的「今開」——那個在分K上是那根
+# 5分K自己的open，是錯的值。
+# caveat-only：不計分、不改conclusion。詳見 sop_rules.yaml
+# indicators.min5_intraday_open_break。
+# ------------------------------------------------------------------
+def _step2_min5_intraday_open_break(df: pd.DataFrame, tf: str, latest: pd.Series,
+                                     caveats: List[str]) -> None:
+    cfg = RULES["indicators"].get("min5_intraday_open_break", {})
+    if tf not in cfg.get("applicable_timeframes", ["5分"]) or not cfg.get("enabled", False):
+        return
+
+    day_open = latest.get("當日開盤")
+    close, ma20 = latest.get("close"), latest.get("MA20")
+    if pd.isna(day_open) or pd.isna(close):
+        return
+    if close >= day_open:
+        return
+
+    if cfg.get("require_ma20_break", True):
+        if pd.isna(ma20) or close >= ma20:
+            return
+        caveats.append(
+            f"⚠️ 5分收盤跌破當日開盤價（{round(float(day_open), 2)}）且同時跌破20MA："
+            "依但丁老師課程，四關價位階高於均線，這種情況可提前預判會往下找"
+            "240~300MA多空區間，不必硬扛"
+        )
+        return
+
+    caveats.append(
+        f"⚠️ 5分收盤跌破當日開盤價（{round(float(day_open), 2)}）"
+        "（對照模式：未要求同時跌破20MA）"
+    )
+
+
+# ------------------------------------------------------------------
 # Step 2 附則（僅60分線適用）：60分20MA~60MA多空預警區間，2026-10-21課程
 # 新增規則（60分MA60是這次新增的均線，原本只有MA20/120/240）。跌破20MA
 # 是第一預警（多單第一步撤離/減碼，或空單第一步試打）；跌破60MA是第二
@@ -1985,6 +2025,7 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str) -> Verdict:
     ma_bias += _step2_60min_turtle_confirm(df, tf, latest, reasons)
     _step2_60min_warning_zone(df, tf, latest, caveats)
     _step2_60min_long_term_zone(df, tf, latest, caveats)
+    _step2_min5_intraday_open_break(df, tf, latest, caveats)
     macd_bias, dead_cross, macd_bearish_divergence = _step3_macd(df, latest, reasons, caveats)
     # KD(36,5,5) Double Check：只適用日/60分/5分，週線維持既有KD(9,3,3)
     # 規則不變（見sop_rules.yaml kd365區塊註解）
