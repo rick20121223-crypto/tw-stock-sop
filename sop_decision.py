@@ -749,6 +749,30 @@ def _step5_mtm(df: pd.DataFrame, tf: str, latest: pd.Series, reasons: List[str])
         return False
 
     confirm_bars = cfg.get("confirm_bars", 1)
+
+    # 2026-12-10新增 dual_line 對照模式：老師的MTM判法是「黃線（MTM）向下
+    # 死叉藍線（MTM_MA）」，不是穿越零軸。MTM_MA 是 calc_mtm() 早就算好的
+    # 10根均線，之前只被畫在圖上。預設仍是 zero_axis（現狀不變），見
+    # sop_rules.yaml indicators.mtm.cross_mode 的說明。
+    if cfg.get("cross_mode", "zero_axis") == "dual_line":
+        if "MTM_MA" not in df.columns or pd.isna(latest.get("MTM_MA")):
+            return False
+        below = df["MTM"] < df["MTM_MA"]
+        if confirm_bars <= 1:
+            # 比照 zero_axis 的做法多抓一根當 shift(1) 的參照基準
+            recent = below.tail(cfg["lookback_bars"] + 1)
+            cross_down = (recent & ~recent.shift(1, fill_value=False)).any()
+            if cross_down or bool(below.iloc[-1]):
+                reasons.append("MTM 黃線向下死叉藍線（雙線模式），60分線短線出場訊號優先示警")
+                return True
+            return False
+        last_n = below.tail(confirm_bars)
+        if len(last_n) == confirm_bars and last_n.all():
+            reasons.append(f"MTM 連續{confirm_bars}根維持黃線在藍線之下（雙線模式），"
+                            "60分線短線出場訊號優先示警（已排除單根雜訊）")
+            return True
+        return False
+
     if confirm_bars <= 1:
         # 舊版行為（預設）：單根K棒翻負，或近lookback_bars根內曾死叉，就觸發。
         # 多抓一根當shift(1)的參照基準：先tail()再shift()的話，視窗裡第一根

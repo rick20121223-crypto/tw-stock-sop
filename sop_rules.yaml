@@ -403,6 +403,20 @@ indicators:
       # 那行文字仍會保留（保持透明度），另在caveats註明那1分被取消。
 
   mtm:
+    # ⚠️ 2026-12-10發現的操作化落差（見 entry_rules.resolved 同日那筆）：
+    # 老師的MTM判法是「黃線（快線）向上黃金交叉藍線（慢線）」，只是勾頭但
+    # 藍線還壓在上面叫「死穴」（準備再殺）。而本程式的 _step5_mtm 判的是
+    # 「MTM 穿越零軸」（MTM<0 就示警），兩條線的交叉完全沒用到——雖然
+    # stock_core.calc_mtm() 早就算出 MTM_MA（10根均線）了，但它只被畫在
+    # pages/_4_個股詳細分析.py 的圖上，從沒進入任何判讀邏輯。
+    # 這不是只影響未來的試單規則：_step5_mtm 驅動 watch_rules.
+    # mtm_60m_exit_downgrade（60分MTM翻空→降級觀望、曝險50%），每天那封信
+    # 現在就在用零軸判法。
+    # 另外老師講的採信順序是「MTM優先主看（兩條線出錯率比CCI低）、CCI做
+    # Double Check」，跟反應速度的時序（CCI最快）是兩件事，見
+    # signal_priority_note。
+    # 改法走對照開關 cross_mode（預設維持零軸，不動現有行為），回測見
+    # test_mtm_cross_mode_compare.py。
     applicable_timeframes: ["60分"]
     lookback_bars: 3    # 檢查近幾根K棒是否死叉翻空
     # 2026-10-07新增：短期訊號反轉比例近期偏高（單週近7成異動幾天內又
@@ -421,7 +435,28 @@ indicators:
     # 關掉退回原本「MTM只要翻空就示警」的行為。
     suppress_during_consolidation: true
 
+    cross_mode: "zero_axis"
+    # "zero_axis"（預設＝現狀不變）：MTM<0 或近lookback_bars根內曾穿破零軸
+    #   就觸發翻空示警。這是2026-12-10之前唯一的行為。
+    # "dual_line"：改用老師的判法——MTM（黃線/快線）向下死叉 MTM_MA（藍線/
+    #   慢線）才算翻空。MTM_MA 是 stock_core.calc_mtm() 早就算好的10根均線，
+    #   不新增指標。
+    # ⚠️ 預設維持 zero_axis：切過去會改變 60分 的翻空示警時機，進而改變
+    # watch_rules.mtm_60m_exit_downgrade 的降級與曝險建議，是真的會改結論的
+    # 開關，不是caveat。要切之前先看 test_mtm_cross_mode_compare.py 的對照
+    # 結果（需要Fugle key）。confirm_bars 在 dual_line 下改成「連續N根維持
+    # 死叉」，語意一致。
+
   cci:
+    # ⚠️ 2026-12-10發現的操作化落差（見 entry_rules.resolved 同日那筆）：
+    # 老師明確說CCI**不用等交叉±100**，看「勾頭／彎頭轉折」就好——因為極端
+    # 盤會「無限鈍化」（一直停在-100/-200以下繼續殺，或高檔鈍化讓你賣飛），
+    # 所以不該套固定數值。而本程式判的是「突破±100後折返穿越」（signal_
+    # threshold=100），正好是老師說不必要的那套。
+    # 影響比MTM那條小：CCI是二線輔助、只降級不升級，不計入score。要改的話
+    # 同樣該走對照開關＋回測，不要直接動 signal_threshold。
+    # 老師也講了採信順序：MTM優先主看（兩條線出錯率比CCI低）、CCI做Double
+    # Check；這跟「CCI反應最快」的時序不衝突，見 signal_priority_note。
     # 第三代領先指標，與 MTM 並列參考，不強制優先順序（見 watch_rules.cci_exit_alert_downgrade）。
     # 二線輔助指標：不接進 score，只用來觸發跟MTM同等級的「觀望」示警，不凌駕MTM/MACD/均線。
     # period：CCI計算用的回看期數，實際算式在stock_core.calc_cci()，這裡僅作
@@ -457,7 +492,10 @@ indicators:
   signal_priority_note:
     enabled: true
     applicable_timeframes: ["60分"]
-    text: "訊號時序參考：CCI最快示警 → MTM同步確認 → KD365雙重確認 → 均線裁決（僅供排序理解，不影響判讀結論）"
+    text: "訊號時序參考：CCI最快示警 → MTM同步確認 → KD365雙重確認 → 均線裁決（僅供排序理解，不影響判讀結論）。注意「反應速度」與「採信順序」是兩件事：CCI(12)反應最快，但老師的採信順序是MTM優先主看（兩條線出錯率比CCI低）、CCI做Double Check"
+    # 2026-12-10補充：原本只寫反應速度的時序，使用者提供的課程內容另外
+    # 講明了採信順序（MTM優先、CCI確認），兩者不衝突但容易被誤讀成同一件
+    # 事，所以在同一句裡講清楚。純文字，不影響任何計分或結論。
 
   left_side_platform:
     exclude_recent_bars: 5   # 排除最近幾根K棒，避免抓到自己
@@ -765,6 +803,11 @@ entry_rules:
       answer: "不是單看跌幾根黑K或跌幾%，而是三個維度同時確認：①價格與乖離（乖離急劇拉大、價格腰斬/六折/四折、市場過度恐慌，但「離均線很遠」不等於可以摸底）②結構與支撐（回測日線120MA／週線35MA／左側平台前波頸線、破關卡後迅速拉回的洗盤、打出兩隻腳未破）③指標與當日之勢（60分MTM極端低檔勾頭、CCI殺入-100~-200與MTM互相Double Check、MACD零軸下很遠、5分線先站穩20MA、今開定當日之勢）。"
       implication: "trial 規則要做的是「組合既有偵測」而不是新寫一套急殺定義——維度二幾乎全部已有實作（_detect_ma120_second_leg／週線35MA打底規則／left_side_platform／_detect_washout_recovery／_detect_platform_second_leg），維度一的乖離鐵律與維度三的MTM/CCI/MACD/5分20MA也都有。crash_definition 因此從「填一個%」改成只剩兩個數字要問（深度回撤門檻與觀察期、MTM+CCI的Double Check組合條件），見該參數的todo。唯一完全沒有的是「跌破今開後迅速拉回站穩」的多方版今開轉折（空方版已有open_reversal_caveat），可對稱寫但要回測。"
       source: "老師說明整理（2026-12-10使用者提供的課程內容，尚待逐條對原文）"
+    - date: "2026-12-10"
+      question: "「MTM＋CCI在極端低檔的Double Check」具體條件是什麼？（CCI要真的向上交叉±100嗎？MTM要連續幾根翻正？兩者要同一根K棒嗎？）"
+      answer: "三個都不是。①CCI不用等交叉±100，看「勾頭／彎頭轉折」就好——老師明確說不套固定數值，因為極端盤會「無限鈍化」（一直停在-100/-200以下繼續殺）；CCI參數統一改12簡化成單一條線，但反應太快、會瞬間破底，單看容易被洗，一定要搭MTM。②MTM不是算翻正根數，而是看「黃線（快線）向上黃金交叉藍線（慢線）」；若只是勾頭但藍線還壓在黃線上面，老師稱為「死穴」（準備再殺）。黃線剛過藍線但有疑慮時，看下一根的收盤與今開確認。③不需同一根K棒——指標本來就有時間差（CCI(12)與MTM最快、KD(36,5,5)晚一點、MACD更慢）。實戰以MTM為優先主看（兩條線出錯率比CCI低），CCI做Double Check，兩者在極端低檔先後轉折向上、且價格沒再破底就算完成。"
+      implication: "⚠️ 這個答案暴露一個現有落差：老師的MTM判法是「雙線黃金/死亡交叉」，而 sop_decision._step5_mtm 現在只看 MTM<0（穿越零軸），完全沒用到第二條線——而 stock_core.calc_mtm 其實早就算出 MTM_MA 了，只被畫在個股詳細分析頁的圖上、從沒進判讀。這不只影響未來的試單規則，_step5_mtm 驅動的 watch_rules.mtm_60m_exit_downgrade 每天都在用零軸判法。CCI 同理（repo用±100折返，老師說看勾頭即可），但CCI是二線輔助只降級，影響較小。改法與對照見 indicators.mtm 的 cross_mode 開關與 test_mtm_cross_mode_compare.py。"
+      source: "老師說明整理（2026-12-10使用者提供的課程內容，尚待逐條對原文）"
 
   # ----------------------------------------------------------------
   # 試單（第一次進場）
@@ -781,7 +824,7 @@ entry_rules:
     crash_definition:
       value: null
       status: pending
-      todo: "問老師：「急殺超跌」的判定已確認是三維度同時確認（見下方2026-12-10整理），結構不用再問。剩下兩個數字還缺：(a)維度一的「腰斬／打六折／打四折」要用自近期高點回落幾%當門檻、觀察期間幾個交易日？老師舉的例子是-40%~-60%（5000→3000、1000→400），跟本repo現有參考值CRASH_THRESHOLD=-0.15差一倍以上，不能直接套。(b)維度三的「MTM＋CCI同時在極端低檔勾頭才算Double Check確認」具體條件是什麼（CCI要真的向上交叉±100還是只要勾頭？MTM要連續幾根翻正？兩者要同一根K棒嗎）？"
+      todo: "問老師：「急殺超跌」的判定已確認是三維度同時確認、維度三的Double Check條件也已確認（見下方整理與 entry_rules.resolved 2026-12-10那兩筆）。只剩一個數字：維度一的「腰斬／打六折／打四折」要用自近期高點回落幾%當門檻、觀察期間幾個交易日？老師舉的例子是-40%~-60%（5000→3000、1000→400），跟本repo現有參考值CRASH_THRESHOLD=-0.15差一倍以上，不能直接套。"
       # 2026-12-10 老師說明整理（使用者提供）：「急殺超跌」不是單看跌幾根
       # 黑K或跌幾%，是三個維度同時確認——
       #   維度一 價格與乖離：短線乖離急劇拉大、價格嚴重打折（腰斬/六折/
