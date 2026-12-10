@@ -31,10 +31,12 @@ class TestPendingGate:
     def test_缺的參數清單有列出來且不含已決定的值(self):
         trial_missing = sd.collect_pending_entry_params("trial")
         assert "trial.failure_exit" in trial_missing
-        assert "trial.stand_above_20ma" in trial_missing
-        # crash_definition 2026-12-10結案（老師沒有這個參數＋使用者決定不設
-        # 深度門檻，value="structural_only"），所以不該再出現在缺的清單裡
+        assert "trial.timeframes.short_term_account" in trial_missing
+        # 2026-12-10結案的兩題不該再出現在缺的清單裡：
+        #   crash_definition  → 老師沒有這個參數＋使用者決定不設深度門檻
+        #   stand_above_20ma  → 老師沒有固定根數，改成四條件組合
         assert not any("crash_definition" in m for m in trial_missing)
+        assert not any("stand_above_20ma" in m for m in trial_missing)
         # 扣抵（2026-12-09老師說明）：原本的角度門檻參數已移除，改用共用的
         # ma_projection_bars，trial/add_position 兩條都依賴它
         assert "ma_projection_bars" in trial_missing
