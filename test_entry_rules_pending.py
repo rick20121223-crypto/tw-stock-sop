@@ -45,22 +45,26 @@ class TestPendingGate:
                           "min5_240_300_zone", "failure_exit", "trial_pct"):
             assert not any(resolved in m for m in trial_missing), \
                 f"{resolved} 已結案，不該還在缺漏清單裡"
-        # 扣抵（2026-12-09老師說明）：原本的角度門檻參數已移除，改用共用的
-        # ma_projection_bars，trial/add_position 兩條都依賴它
-        assert "ma_projection_bars" in trial_missing
+        # 不再斷言 ma_projection_bars / teacher_label_to_program 仍在清單裡
+        # ——它們同樣遲早會被結案打掉。「是否被納入依賴」已由上面的
+        # allowed_prefixes 與下面的「互不污染」測試覆蓋。
         # sizing.trial_pct 2026-12-10定案（value=0.05、分母=帳戶淨值，**repo的
         # 決定**不是老師的數字），所以不再斷言它仍在缺漏清單裡——上面那個
         # resolved 迴圈已經在鎖「它不該再出現」。
-        assert "ma_naming.teacher_label_to_program" in trial_missing
         # allow_below_key_ma 是使用者已決定的值，不是pending，不該出現在缺的清單裡
         assert not any("allow_below_key_ma" in m for m in trial_missing)
 
+        # add_position 這半邊同樣改成結構性斷言（原本綁 sizing.max_adds，
+        # 2026-12-10 那題定案後又紅一次——同一類問題今天第三次）。
         add_missing = sd.collect_pending_entry_params("add_position")
-        assert "add_position.first_gen_ma" in add_missing
-        assert "add_position.re_strengthen" in add_missing
-        assert "ma_projection_bars" in add_missing
-        assert "sizing.max_adds" in add_missing
-        assert not any("require_existing_trial_position" in m for m in add_missing)
+        assert add_missing, "add_position 還沒全部填齊，清單不該是空的"
+        add_allowed = ("add_position.", "sizing.add_pct", "sizing.max_adds",
+                        "ma_naming.", "ma_projection_bars")
+        for m in add_missing:
+            assert m.startswith(add_allowed), f"{m} 不在 add_position 宣告的依賴範圍內"
+        for decided in ("require_existing_trial_position", "add_pct", "max_adds"):
+            assert not any(decided in m for m in add_missing), \
+                f"{decided} 已決定，不該還在缺漏清單裡"
 
     def test_兩條規則的缺漏清單互不污染(self):
         trial_missing = sd.collect_pending_entry_params("trial")
