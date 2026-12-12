@@ -242,6 +242,47 @@ def _detect_open_reversal(df: pd.DataFrame, tf: str, latest: pd.Series) -> Optio
 
 
 # ------------------------------------------------------------------
+# 跌破今開後拉回站穩（2026-12-12）——_detect_open_reversal 的**多方鏡像**
+# 老師：「急殺隔天如果開低沒有再破低，或是盤中跌破開盤價後迅速拉回並站穩
+# 開盤價之上（甚至直接開高走高），就代表當天多方開始接手」、「隔天開盤後
+# 能守住開盤價不破，才算有實力挑戰扭轉趨勢」。
+# 刻意不要求爆量（空方版要爆量是因為課程講的是「爆量收低＝倒貨」，多方這側
+# 老師講拉回站穩時沒提到量）——詳見 sop_rules.yaml 的
+# four_key_prices.open_recovery_caveat 註解。
+# 純偵測，不計分、不改結論；提示文字由 _open_recovery_caveat() 產生。
+# ------------------------------------------------------------------
+def _detect_open_recovery(df: pd.DataFrame, tf: str, latest: pd.Series) -> Optional[dict]:
+    """盤中跌破今開但收盤站回今開之上時回傳細節dict，否則None。"""
+    cfg = RULES["indicators"]["four_key_prices"].get("open_recovery_caveat", {})
+    if not cfg.get("enabled", False):
+        return None
+    if tf not in cfg.get("applicable_timeframes", ["日"]):
+        return None
+
+    today_open = latest.get("open")
+    today_low = latest.get("min")
+    close = latest.get("close")
+    if any(pd.isna(v) for v in (today_open, today_low, close)):
+        return None
+    # 盤中曾經往下破（最低<今開）、收盤卻站回今開之上
+    if not (today_low < today_open and close >= today_open):
+        return None
+
+    return {"open": float(today_open), "low": float(today_low), "close": float(close)}
+
+
+def _open_recovery_caveat(detail: Optional[dict], caveats: List[str]) -> None:
+    if not detail:
+        return
+    dip = round((detail["open"] - detail["low"]) / detail["open"] * 100, 1)
+    caveats.append(
+        f"盤中跌破今開{round(detail['open'], 2)}（最低{round(detail['low'], 2)}、"
+        f"下探{dip}%）後拉回，收盤站回今開之上："
+        "依但丁老師課程，這代表當天多方開始接手（僅提示，不計分、不改結論）"
+    )
+
+
+# ------------------------------------------------------------------
 # 漲停打開又跌破（2026-12-10使用者提供的課程內容）
 # 老師：「一個漲停價會打開，其實是非常不好」。聯茂案例在上方還有下彎35MA
 # 壓制時出現這個型態，早上9點多就砍掉七到八成、只留兩成。
@@ -2150,6 +2191,8 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str) -> Verdict:
     # 兩條指向同一個方向，見sop_rules.yaml indicators.limit_up_reversal註解）
     _limit_up_reversal_caveat(_detect_limit_up_reversal(df, tf, latest),
                                df, tf, latest, caveats)
+    # 2026-12-12新增：跌破今開後拉回站穩（多方鏡像，caveat-only）
+    _open_recovery_caveat(_detect_open_recovery(df, tf, latest), caveats)
     if _obv_bull_trap_caveat(open_reversal, volume_bias, caveats):
         obv_cfg = RULES["indicators"]["volume"]["obv_bull_trap_caveat"]
         if obv_cfg.get("obv_bull_trap_suppress_bonus", False):
