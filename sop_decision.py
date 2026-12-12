@@ -29,6 +29,7 @@ from stock_core import (
     FAST_MA,
     HALF_YEAR_MA,
     KEY_MA,
+    TIMEFRAME_MA_PERIODS,
     ma_slope,
     normalize_timeframe,
 )
@@ -144,6 +145,10 @@ class Verdict:
     volume_breakout_confirmed: bool = False  # 三角收斂帶量突破確認（見_detect_triangle_consolidation）
     suggested_exposure: Optional[int] = None  # 100/70/50/30/0，None=無法明確分類（見exposure_rules）
     ma_add_conflict: Optional[dict] = None  # 「平台守住 vs 均線否決加碼」衝突案例，None=沒衝突（見_detect_ma_add_conflict）
+    # 「均線值>收盤且斜率下彎」的上方壓制均線快照（見_detect_overhead_ma_pressure）。
+    # None=沒偵測（開關關／均線算不出來），[]=偵測過確認沒壓制——這個區分是
+    # combine 層「誠實降級」的基礎，不可以把兩者混成一個空list。
+    overhead_ma_pressure: Optional[List[dict]] = None
 
 
 # ------------------------------------------------------------------
@@ -1815,6 +1820,67 @@ def _detect_ma_add_conflict(tf: str, latest: pd.Series, conclusion: str,
 
 
 # ------------------------------------------------------------------
+# 上方均線壓制快照（純偵測，不改結論）
+# ------------------------------------------------------------------
+# 2026-12-12新增，實作 sop_rules.yaml entry_rules.add_position.first_gen_ma
+# 的條件②（(b)：均線數值>收盤 **且** 斜率下彎，兩者同時成立才算實質壓制；
+# 判定用收盤，不是盤中最高價）。
+#
+# 這層刻意只掃「這個週期自己的均線」、**不套 scan_ladder**：偵測保持笨而可
+# 重用，「哪個週期該看上層哪幾條」的規則住在 ladder 裡，由 combine 層過濾
+# （見_cross_tf_add_pressure）。evaluate_timeframe() 一次只吃一個週期的df，
+# 不可能在這裡做跨週期判斷——那正是 first_gen_ma (a) 那條 ⚠️⚠️ 註記講的
+# 結構問題。
+#
+# 回傳值要區分 None 與 []：
+#   None = 沒偵測（開關關閉／這個週期一條均線都算不出來）
+#   []   = 偵測過，確認沒有壓制
+# 這個區分是「誠實降級」的基礎——缺資料不可以靜默當成沒壓制。
+# ------------------------------------------------------------------
+def _detect_overhead_ma_pressure(df: pd.DataFrame, tf: str, latest: pd.Series,
+                                  cfg: dict) -> Optional[List[dict]]:
+    if not cfg.get("enabled", False):
+        return None
+    close = latest.get("close")
+    if pd.isna(close):
+        return None
+
+    slope_lookback = RULES["indicators"]["ma_slope"]["lookback"]
+    require_above = cfg.get("require_above_close", True)
+    require_down = cfg.get("require_slope_down", True)
+
+    hits: List[dict] = []
+    scanned = 0
+    for period in TIMEFRAME_MA_PERIODS[tf]:
+        ma_col = f"MA{period}"
+        if ma_col not in df.columns:
+            continue
+        ma_value = latest.get(ma_col)
+        if pd.isna(ma_value):
+            continue
+        scanned += 1
+        slope = ma_slope(df, ma_col, lookback=slope_lookback)
+        if require_above and not float(ma_value) > float(close):
+            continue
+        if require_down and slope != "下彎":
+            continue
+        hits.append({
+            "timeframe": tf,
+            "ma_col": ma_col,
+            "ma_value": round(float(ma_value), 2),
+            "close": round(float(close), 2),
+            # 正值＝均線壓在收盤上方幾%。老師明講沒有固定%門檻，這個數字
+            # 只用來呈現「貼近天花板」vs「均線還很遠」，不當判定門檻。
+            "gap_pct": round((float(ma_value) - float(close)) / float(close) * 100, 2),
+            "slope": slope,
+        })
+
+    if scanned == 0:
+        return None     # 一條均線都算不出來 → 沒偵測，不是「沒壓制」
+    return hits
+
+
+# ------------------------------------------------------------------
 # 共用演算法：「兩次腳測試同一支撐、未破」偵測。window內「min <=
 # reference*near_tolerance」的K棒視為測到支撐，依leg_split_rebound的
 # 反彈幅度分段成不同「腳」；若最後一段夠新(recent_bars內)、且最後一腳
@@ -2514,11 +2580,19 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str) -> Verdict:
         tf, latest, conclusion, KEY_MA[tf], key_slope, held_support,
         platform_second_leg_level, ma_bias, score, strong_bullish, bear_guard_triggered)
 
+    # ---- 2026-12-12新增：上方均線壓制快照。純記錄，跨週期裁決在
+    # combine_timeframes 層（見_detect_overhead_ma_pressure 區塊註解）。----
+    overhead_ma_pressure = _detect_overhead_ma_pressure(
+        df, tf, latest,
+        RULES.get("entry_rules", {}).get("add_position", {}).get(
+            "overhead_ma_pressure", {}))
+
     return Verdict(conclusion=conclusion, confidence=confidence, score=score,
                     reasons=reasons, caveats=caveats,
                     volume_breakout_confirmed=triangle_breakout_confirmed,
                     suggested_exposure=suggested_exposure,
-                    ma_add_conflict=ma_add_conflict)
+                    ma_add_conflict=ma_add_conflict,
+                    overhead_ma_pressure=overhead_ma_pressure)
 
 
 # ------------------------------------------------------------------

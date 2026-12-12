@@ -60,3 +60,92 @@ class TestYamlConfig:
         missing = sd.collect_pending_entry_params("add_position")
         assert any("overhead_ma_pressure.scan_ladder" in p for p in missing), \
             f"pending 的 ladder 應該被 collect_pending_entry_params 掃到，實際：{missing}"
+
+
+def _make_df(tf: str, drift: float, n: int = 400) -> pd.DataFrame:
+    """造一段單調走勢的合成K線。drift<0 一路跌（均線全在收盤之上且下彎），
+    drift>0 一路漲（均線全在收盤之下且上揚）。n=400 是為了讓5分的MA300、
+    60分的MA240 都算得出來。"""
+    import numpy as np
+
+    from stock_core import run_all_indicators
+
+    prices = list(np.linspace(100.0, 100.0 * (1 + drift), n))
+    df = pd.DataFrame({
+        "date": pd.date_range("2025-01-01", periods=n, freq="h"),
+        "open": prices,
+        "max": [p * 1.005 for p in prices],
+        "min": [p * 0.995 for p in prices],
+        "close": prices,
+        "volume": [10_000_000] * n,
+    })
+    return run_all_indicators(df, tf)
+
+
+class TestDetect:
+    def test_下跌段的均線全部在收盤之上且下彎就全部算壓制(self):
+        df = _make_df("60分", drift=-0.5)
+        hits = sd._detect_overhead_ma_pressure(df, "60分", df.iloc[-1], _cfg())
+        assert hits, "一路下跌時上方均線應該全數算壓制"
+        cols = {h["ma_col"] for h in hits}
+        assert {"MA20", "MA60", "MA120", "MA240"} <= cols
+        for h in hits:
+            assert h["slope"] == "下彎"
+            assert h["ma_value"] > h["close"]
+            assert h["gap_pct"] > 0, "gap_pct 正值代表均線壓在收盤上方"
+
+    def test_上漲段沒有任何壓制但回空list不是None(self):
+        df = _make_df("60分", drift=0.5)
+        hits = sd._detect_overhead_ma_pressure(df, "60分", df.iloc[-1], _cfg())
+        assert hits == [], "偵測跑過、確認沒壓制 → 空list，不是None"
+        assert hits is not None
+
+    def test_均線在上但上揚不算壓制(self):
+        """(b) 要求兩個條件同時成立，只有「在上方」不夠。"""
+        df = _make_df("60分", drift=0.5)
+        latest = df.iloc[-1].copy()
+        latest["close"] = float(latest["MA240"]) - 10.0   # 壓到均線之下
+        hits = sd._detect_overhead_ma_pressure(df, "60分", latest, _cfg())
+        assert all(h["ma_col"] != "MA240" for h in hits), \
+            "MA240 雖然在收盤之上，但斜率上揚，不算壓制"
+
+    def test_判定用收盤不是盤中最高價(self):
+        """(b)① 盤中一度衝上去又收回來，只要收盤收不過去就算被壓制。"""
+        df = _make_df("60分", drift=-0.5)
+        latest = df.iloc[-1].copy()
+        latest["max"] = float(latest["MA240"]) + 50.0     # 盤中穿過去
+        hits = sd._detect_overhead_ma_pressure(df, "60分", latest, _cfg())
+        assert any(h["ma_col"] == "MA240" for h in hits), \
+            "盤中穿過但收盤沒過，仍須判定為壓制"
+
+    def test_關閉開關回None不是空list(self):
+        df = _make_df("60分", drift=-0.5)
+        cfg = _cfg()
+        cfg["enabled"] = False
+        try:
+            assert sd._detect_overhead_ma_pressure(df, "60分", df.iloc[-1], cfg) is None
+        finally:
+            cfg["enabled"] = True
+
+    def test_均線全算不出來回None不是空list(self):
+        """資料太短、一條均線都算不出來 → 沒偵測，不是「沒壓制」。"""
+        df = _make_df("60分", drift=-0.5, n=10)
+        assert sd._detect_overhead_ma_pressure(df, "60分", df.iloc[-1], _cfg()) is None
+
+    def test_verdict帶出這個欄位(self):
+        df = _make_df("60分", drift=-0.5)
+        verdict = sd.evaluate_timeframe(df, "60分")
+        assert verdict.overhead_ma_pressure, "evaluate_timeframe 要把快照帶出來"
+
+    def test_不影響conclusion與score(self):
+        """caveat-only 的核心保證：開/關這個偵測，結論與分數必須完全一樣。"""
+        df = _make_df("60分", drift=-0.5)
+        cfg = _cfg()
+        cfg["enabled"] = True
+        on = sd.evaluate_timeframe(df, "60分")
+        cfg["enabled"] = False
+        off = sd.evaluate_timeframe(df, "60分")
+        cfg["enabled"] = True
+        assert on.conclusion == off.conclusion
+        assert on.score == off.score
+        assert on.caveats == off.caveats, "偵測層本身不掛caveat，但書是combine層才加"
