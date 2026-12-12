@@ -148,7 +148,15 @@ class Verdict:
     # 「均線值>收盤且斜率下彎」的上方壓制均線快照（見_detect_overhead_ma_pressure）。
     # None=沒偵測（開關關／均線算不出來），[]=偵測過確認沒壓制——這個區分是
     # combine 層「誠實降級」的基礎，不可以把兩者混成一個空list。
+    # ⚠️ 這個快照是**未經 scan_ladder 過濾的全量**：日線快照本來就會合法含
+    # MA240（老師明講日線不設240MA是 scan_ladder 的過濾規則，不是偵測層的
+    # 規則），直接讀這個欄位的人要自己套 ladder，不要以為裡面只有 ladder
+    # 允許的均線。
     overhead_ma_pressure: Optional[List[dict]] = None
+    # 均線值>收盤、但 ma_slope() 回傳"資料不足"（斜率算不出來，例如K棒不夠
+    # 算MA240）的均線清單（見_detect_overhead_ma_pressure）。None/[]語意跟
+    # overhead_ma_pressure一致。跟hits分開放，不要混進同一個list裡。
+    overhead_ma_pressure_indeterminate: Optional[List[dict]] = None
 
 
 # ------------------------------------------------------------------
@@ -1836,20 +1844,35 @@ def _detect_ma_add_conflict(tf: str, latest: pd.Series, conclusion: str,
 #   None = 沒偵測（開關關閉／這個週期一條均線都算不出來）
 #   []   = 偵測過，確認沒有壓制
 # 這個區分是「誠實降級」的基礎——缺資料不可以靜默當成沒壓制。
+#
+# 2026-12-13修正：原本 scanned（算得出均線值）跟「斜率算得出來」混在一起
+# ——ma_slope() 在K棒不夠時回傳"資料不足"（例如剛好242根K棒時MA240），這種
+# 均線雖然在收盤之上，但因為 slope != "下彎" 被判定不算壓制，卻早就被計進
+# scanned 了，呼叫端完全看不出來「確認沒壓制」跟「斜率算不出來」的差別
+# ——這正是本輪整支規則要擋的「靜默當成沒壓制」，只是縮小到單一均線的
+# 顆粒度重演一次。現在額外回傳 indeterminate：均線值>收盤、但斜率算不出
+# 來的那些均線，一樣用 None/[] 區分「沒偵測」跟「偵測過、沒有這種均線」。
 # ------------------------------------------------------------------
-def _detect_overhead_ma_pressure(df: pd.DataFrame, tf: str, latest: pd.Series,
-                                  cfg: dict) -> Optional[List[dict]]:
+def _detect_overhead_ma_pressure(
+        df: pd.DataFrame, tf: str, latest: pd.Series,
+        cfg: dict) -> Tuple[Optional[List[dict]], Optional[List[dict]]]:
+    """回傳 (hits, indeterminate)。
+    hits          = 均線值>收盤 且 斜率下彎 → 判定為壓制
+    indeterminate = 均線值>收盤，但 ma_slope() 回傳"資料不足"，斜率無法
+                    判斷，所以不能放進hits、但也不能放給呼叫端誤以為沒壓制
+    兩者都是 None=沒偵測、[]=偵測過確認沒有。"""
     if not cfg.get("enabled", False):
-        return None
+        return None, None
     close = latest.get("close")
     if pd.isna(close):
-        return None
+        return None, None
 
     slope_lookback = RULES["indicators"]["ma_slope"]["lookback"]
     require_above = cfg.get("require_above_close", True)
     require_down = cfg.get("require_slope_down", True)
 
     hits: List[dict] = []
+    indeterminate: List[dict] = []
     scanned = 0
     for period in TIMEFRAME_MA_PERIODS[tf]:
         ma_col = f"MA{period}"
@@ -1859,10 +1882,20 @@ def _detect_overhead_ma_pressure(df: pd.DataFrame, tf: str, latest: pd.Series,
         if pd.isna(ma_value):
             continue
         scanned += 1
-        slope = ma_slope(df, ma_col, lookback=slope_lookback)
-        if require_above and not float(ma_value) > float(close):
+        is_above = float(ma_value) > float(close)
+        if require_above and not is_above:
             continue
+        slope = ma_slope(df, ma_col, lookback=slope_lookback)
         if require_down and slope != "下彎":
+            if is_above and slope == "資料不足":
+                indeterminate.append({
+                    "timeframe": tf,
+                    "ma_col": ma_col,
+                    "ma_value": round(float(ma_value), 2),
+                    "close": round(float(close), 2),
+                    "gap_pct": round((float(ma_value) - float(close)) / float(close) * 100, 2),
+                    "slope": slope,
+                })
             continue
         hits.append({
             "timeframe": tf,
@@ -1876,8 +1909,8 @@ def _detect_overhead_ma_pressure(df: pd.DataFrame, tf: str, latest: pd.Series,
         })
 
     if scanned == 0:
-        return None     # 一條均線都算不出來 → 沒偵測，不是「沒壓制」
-    return hits
+        return None, None     # 一條均線都算不出來 → 沒偵測，不是「沒壓制」
+    return hits, indeterminate
 
 
 # ------------------------------------------------------------------
@@ -2582,7 +2615,7 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str) -> Verdict:
 
     # ---- 2026-12-12新增：上方均線壓制快照。純記錄，跨週期裁決在
     # combine_timeframes 層（見_detect_overhead_ma_pressure 區塊註解）。----
-    overhead_ma_pressure = _detect_overhead_ma_pressure(
+    overhead_ma_pressure, overhead_ma_pressure_indeterminate = _detect_overhead_ma_pressure(
         df, tf, latest,
         RULES.get("entry_rules", {}).get("add_position", {}).get(
             "overhead_ma_pressure", {}))
@@ -2592,7 +2625,8 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str) -> Verdict:
                     volume_breakout_confirmed=triangle_breakout_confirmed,
                     suggested_exposure=suggested_exposure,
                     ma_add_conflict=ma_add_conflict,
-                    overhead_ma_pressure=overhead_ma_pressure)
+                    overhead_ma_pressure=overhead_ma_pressure,
+                    overhead_ma_pressure_indeterminate=overhead_ma_pressure_indeterminate)
 
 
 # ------------------------------------------------------------------
@@ -2773,12 +2807,16 @@ def _combine_timeframes_day_60m_primary(verdicts: Dict[str, Verdict], detail: di
 # 還要往上掃 60分 與日線有沒有下彎均線壓在頭上。scan_ladder 就是「哪個進場
 # 週期要往上掃哪些週期的哪幾條均線」。
 #
-# 三種結果刻意分開記，不混成一個 bool：
+# 四種結果刻意分開記，不混成一個 bool：
 #   pressure        ：命中的壓制均線
 #   unverified_tfs  ：ladder 要掃、但這次判讀沒有那個週期的資料（或快照是
 #                     None）→ **誠實降級**，明寫無法驗證。絕對不可以靜默
 #                     當成沒壓制——靜默放行才是危險的那個方向。
 #                     實際案例：pages/1_短線進場.py 只抓60分/5分，沒有日線。
+#   indeterminate_mas：ladder 掃到的均線裡，有均線值>收盤但斜率算不出來
+#                     （ma_slope()回傳"資料不足"，見_detect_overhead_ma_pressure
+#                     2026-12-13修正）→ 一樣是誠實降級，只是顆粒度在單一
+#                     均線而不是整個週期。
 #   pending_tfs     ：ladder 還是 pending（老師沒講日線/週線往上掃什麼）→
 #                     規則未定，不是資料問題，不生成使用者可見但書。
 #
@@ -2804,6 +2842,7 @@ def _cross_tf_add_pressure(verdicts: Dict[str, Verdict], cfg: dict) -> dict:
 
         pressure: List[dict] = []
         unverified: List[str] = []
+        indeterminate_mas: List[dict] = []
         for upper_tf, periods in ladder.items():
             upper = verdicts.get(upper_tf)
             snapshot = upper.overhead_ma_pressure if upper is not None else None
@@ -2812,12 +2851,15 @@ def _cross_tf_add_pressure(verdicts: Dict[str, Verdict], cfg: dict) -> dict:
                 continue
             wanted = {f"MA{p}" for p in periods}
             pressure.extend(h for h in snapshot if h["ma_col"] in wanted)
+            unknown_snapshot = upper.overhead_ma_pressure_indeterminate or []
+            indeterminate_mas.extend(h for h in unknown_snapshot if h["ma_col"] in wanted)
 
-        caveats = _cross_tf_add_pressure_caveats(pressure, unverified)
-        if pressure or unverified:
+        caveats = _cross_tf_add_pressure_caveats(pressure, unverified, indeterminate_mas)
+        if pressure or unverified or indeterminate_mas:
             by_entry_tf[entry_tf] = {
                 "pressure": pressure,
                 "unverified_tfs": unverified,
+                "indeterminate_mas": indeterminate_mas,
                 "但書": caveats,
             }
 
@@ -2826,8 +2868,8 @@ def _cross_tf_add_pressure(verdicts: Dict[str, Verdict], cfg: dict) -> dict:
     return {"依進場週期": by_entry_tf, "規則未定週期": pending_entry_tfs}
 
 
-def _cross_tf_add_pressure_caveats(pressure: List[dict],
-                                    unverified: List[str]) -> List[str]:
+def _cross_tf_add_pressure_caveats(pressure: List[dict], unverified: List[str],
+                                    indeterminate_mas: List[dict]) -> List[str]:
     """把壓制結果轉成白話但書。PRODUCT.md 原則5：給不熟技術指標的家人/朋友
     看的結論要有白話說明，不能只丟均線數字。"""
     out = []
@@ -2840,6 +2882,12 @@ def _cross_tf_add_pressure_caveats(pressure: List[dict],
             f"⚠️ 上方還有{len(pressure)}條下彎均線壓著（{detail}），"
             "小均線打不贏大均線，依但丁老師規則不加碼"
             "（僅提示，本輪不改變結論）"
+        )
+    if indeterminate_mas:
+        detail = "、".join(f"{h['timeframe']}{h['ma_col']}" for h in indeterminate_mas)
+        out.append(
+            f"上層{detail}資料不足，無法判斷是否下彎壓制"
+            "——這不等於沒有壓制，加碼前請自行確認"
         )
     if unverified:
         out.append(
@@ -2860,20 +2908,27 @@ def combine_timeframes(verdicts: Dict[str, Verdict]) -> dict:
         for tf, v in verdicts.items()
     }
 
+    # 2026-12-13修正：原本這條單週期 early return 在模式分派（下面）跟
+    # 跨週期壓制 hook（再下面）**之前**就 return 掉了——單週期是資料最少的
+    # 情形，卻反而是唯一沒機會掛「無法驗證」但書的路徑，跟本輪「誠實降級」
+    # 的精神直接衝突（實際案例：pages/1_短線進場.py 兩個intraday抓取有一個
+    # 落空時，就會只剩一個週期落到這條）。現在改成單週期也照走 hook，但
+    # 「最終建議」維持原樣、一個字不動——那才是這條路徑本來的保證。
     if len(verdicts) == 1:
         only_tf = next(iter(verdicts))
-        return {"最終建議": verdicts[only_tf].conclusion, "各週期明細": detail}
-
-    mode_cfg = RULES["watch_rules"].get("combine_timeframes_mode", {})
-    if mode_cfg.get("mode") == "day_60m_primary":
-        result = _combine_timeframes_day_60m_primary(verdicts, detail, mode_cfg)
+        result = {"最終建議": verdicts[only_tf].conclusion, "各週期明細": detail}
     else:
-        result = _combine_timeframes_legacy(verdicts, detail)
+        mode_cfg = RULES["watch_rules"].get("combine_timeframes_mode", {})
+        if mode_cfg.get("mode") == "day_60m_primary":
+            result = _combine_timeframes_day_60m_primary(verdicts, detail, mode_cfg)
+        else:
+            result = _combine_timeframes_legacy(verdicts, detail)
 
     # ---- 2026-12-12新增：跨週期上方均線壓制（caveat-only）。兩個 combine
-    # 模式共用同一個掛點，不在各自的 _combine_timeframes_* 內部各寫一份。
-    # 刻意只動 result 的新欄位與 detail 的但書，「最終建議」一個字都不改
-    # ——classify_final() 是純字串比對，動它就會改變 signal_log.csv 的分類。
+    # 模式、以及上面的單週期路徑，共用同一個掛點，不在各自分支內部各寫
+    # 一份。刻意只動 result 的新欄位與 detail 的但書，「最終建議」一個字
+    # 都不改——classify_final() 是純字串比對，動它就會改變 signal_log.csv
+    # 的分類。----
     pressure = _cross_tf_add_pressure(
         verdicts,
         RULES.get("entry_rules", {}).get("add_position", {}).get(

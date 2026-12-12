@@ -2,17 +2,16 @@
 跨週期上方均線壓制（加碼否決的跨週期重構 Phase 1，caveat-only）測試。
 
 三部分：
-1. yaml 設定：resolved 的 ladder 照老師原話、pending 的不准自己填、老師
-   明確排除的均線（60分35MA、日線240MA）不准出現。
+1. yaml 設定：resolved 的 ladder 依2026-12-10老師說明整理填好、pending 的
+   不准自己填、老師明確排除的均線（60分35MA、日線240MA）不准出現。
 2. 偵測層 _detect_overhead_ma_pressure：(b) 的兩個條件、判定用收盤不用盤中
-   高、None vs [] 的語意區分。
+   高、None vs [] 的語意區分、斜率算不出來(indeterminate)不可靜默當沒壓制。
 3. combine 層 _cross_tf_add_pressure：ladder 過濾、缺上層資料誠實降級、
-   pending 略過、不 mutate Verdict.caveats、不改最終建議。
+   pending 略過、不 mutate Verdict.caveats、不改最終建議（含單週期路徑）。
 
 設計文件：docs/superpowers/specs/2026-12-12-cross-tf-add-veto-design.md
 """
 import pandas as pd
-import pytest
 
 import sop_decision as sd
 from sop_decision import RULES
@@ -31,7 +30,7 @@ class TestYamlConfig:
         assert cfg["require_above_close"] is True
         assert cfg["require_slope_down"] is True
 
-    def test_五分與六十分的ladder已依老師原話填好(self):
+    def test_五分與六十分的ladder已依課程整理填好(self):
         ladder = _cfg()["scan_ladder"]
         for entry_tf in ("5分", "60分"):
             assert ladder[entry_tf]["status"] == "resolved"
@@ -85,7 +84,7 @@ def _make_df(tf: str, drift: float, n: int = 400) -> pd.DataFrame:
 class TestDetect:
     def test_下跌段的均線全部在收盤之上且下彎就全部算壓制(self):
         df = _make_df("60分", drift=-0.5)
-        hits = sd._detect_overhead_ma_pressure(df, "60分", df.iloc[-1], _cfg())
+        hits, indeterminate = sd._detect_overhead_ma_pressure(df, "60分", df.iloc[-1], _cfg())
         assert hits, "一路下跌時上方均線應該全數算壓制"
         cols = {h["ma_col"] for h in hits}
         assert {"MA20", "MA60", "MA120", "MA240"} <= cols
@@ -93,19 +92,21 @@ class TestDetect:
             assert h["slope"] == "下彎"
             assert h["ma_value"] > h["close"]
             assert h["gap_pct"] > 0, "gap_pct 正值代表均線壓在收盤上方"
+        assert indeterminate == [], "400根K棒夠算所有均線的斜率，不該有算不出來的"
 
     def test_上漲段沒有任何壓制但回空list不是None(self):
         df = _make_df("60分", drift=0.5)
-        hits = sd._detect_overhead_ma_pressure(df, "60分", df.iloc[-1], _cfg())
+        hits, indeterminate = sd._detect_overhead_ma_pressure(df, "60分", df.iloc[-1], _cfg())
         assert hits == [], "偵測跑過、確認沒壓制 → 空list，不是None"
         assert hits is not None
+        assert indeterminate == []
 
     def test_均線在上但上揚不算壓制(self):
         """(b) 要求兩個條件同時成立，只有「在上方」不夠。"""
         df = _make_df("60分", drift=0.5)
         latest = df.iloc[-1].copy()
         latest["close"] = float(latest["MA240"]) - 10.0   # 壓到均線之下
-        hits = sd._detect_overhead_ma_pressure(df, "60分", latest, _cfg())
+        hits, _indeterminate = sd._detect_overhead_ma_pressure(df, "60分", latest, _cfg())
         assert all(h["ma_col"] != "MA240" for h in hits), \
             "MA240 雖然在收盤之上，但斜率上揚，不算壓制"
 
@@ -114,7 +115,7 @@ class TestDetect:
         df = _make_df("60分", drift=-0.5)
         latest = df.iloc[-1].copy()
         latest["max"] = float(latest["MA240"]) + 50.0     # 盤中穿過去
-        hits = sd._detect_overhead_ma_pressure(df, "60分", latest, _cfg())
+        hits, _indeterminate = sd._detect_overhead_ma_pressure(df, "60分", latest, _cfg())
         assert any(h["ma_col"] == "MA240" for h in hits), \
             "盤中穿過但收盤沒過，仍須判定為壓制"
 
@@ -123,19 +124,46 @@ class TestDetect:
         cfg = _cfg()
         cfg["enabled"] = False
         try:
-            assert sd._detect_overhead_ma_pressure(df, "60分", df.iloc[-1], cfg) is None
+            hits, indeterminate = sd._detect_overhead_ma_pressure(df, "60分", df.iloc[-1], cfg)
+            assert hits is None
+            assert indeterminate is None
         finally:
             cfg["enabled"] = True
 
     def test_均線全算不出來回None不是空list(self):
         """資料太短、一條均線都算不出來 → 沒偵測，不是「沒壓制」。"""
         df = _make_df("60分", drift=-0.5, n=10)
-        assert sd._detect_overhead_ma_pressure(df, "60分", df.iloc[-1], _cfg()) is None
+        hits, indeterminate = sd._detect_overhead_ma_pressure(df, "60分", df.iloc[-1], _cfg())
+        assert hits is None
+        assert indeterminate is None
+
+    def test_斜率算不出來的均線進indeterminate不是靜默排除(self):
+        """2026-12-13修正：MA240剛好算得出均線值、但lookback不夠算斜率時
+        （242根K棒），不可以被靜默排除在hits之外、卻什麼痕跡都不留——必須
+        進indeterminate，讓呼叫端知道「這條均線沒驗證過」而不是「沒壓制」。
+        243根時lookback夠了，MA240才會真的出現在hits或被判定非壓制。"""
+        df = _make_df("60分", drift=-0.5, n=242)
+        hits, indeterminate = sd._detect_overhead_ma_pressure(df, "60分", df.iloc[-1], _cfg())
+        assert "MA240" not in {h["ma_col"] for h in hits}, \
+            "242根K棒時MA240的斜率算不出來，不該出現在hits裡"
+        assert "MA240" in {h["ma_col"] for h in indeterminate}, \
+            "MA240 算得出均線值且在收盤之上，但斜率資料不足，應該進indeterminate"
+        for h in indeterminate:
+            assert h["slope"] == "資料不足"
+            assert h["ma_value"] > h["close"], "indeterminate只收「均線>收盤」那些"
+
+        df2 = _make_df("60分", drift=-0.5, n=243)
+        hits2, indeterminate2 = sd._detect_overhead_ma_pressure(df2, "60分", df2.iloc[-1], _cfg())
+        assert "MA240" in {h["ma_col"] for h in hits2}, \
+            "243根K棒時MA240的斜率算得出來，應該正常進hits"
+        assert "MA240" not in {h["ma_col"] for h in indeterminate2}
 
     def test_verdict帶出這個欄位(self):
         df = _make_df("60分", drift=-0.5)
         verdict = sd.evaluate_timeframe(df, "60分")
         assert verdict.overhead_ma_pressure, "evaluate_timeframe 要把快照帶出來"
+        assert verdict.overhead_ma_pressure_indeterminate == [], \
+            "400根K棒不該有算不出斜率的均線"
 
     def test_不影響conclusion與score(self):
         """caveat-only 的核心保證：開/關這個偵測，結論與分數必須完全一樣。"""
@@ -253,7 +281,9 @@ class TestCombineIntegration:
             f"Verdict.caveats 被 combine 層污染了：{v60.caveats}"
 
     def test_最終建議完全不變(self):
-        """caveat-only 的核心保證。"""
+        """caveat-only 的核心保證。兩個combine模式都要驗——只測預設的
+        day_60m_primary會漏掉legacy模式單靠yaml改壞的風險（見2026-12-13
+        補的sibling測試test_最終建議完全不變_兩個combine模式都要驗）。"""
         verdicts = {
             "日": _verdict(conclusion="加碼", pressure=[_hit("日", "MA35")]),
             "60分": _verdict(conclusion="加碼", pressure=[]),
@@ -268,3 +298,72 @@ class TestCombineIntegration:
             cfg["enabled"] = True
         assert on == off, f"最終建議被改變了：{on!r} vs {off!r}"
         assert sd.classify_final(on) == sd.classify_final(off)
+
+    def test_最終建議完全不變_兩個combine模式都要驗(self):
+        """2026-12-13新增（授權extra 8）：上面那條測試只測了預設的
+        day_60m_primary模式，等於caveat-only的保證沒有擋到「只改yaml的
+        combine_timeframes_mode.mode就讓結論跟著變」這種回歸。兩個模式都要
+        驗 enabled on/off 的最終建議完全一致。"""
+        verdicts = {
+            "日": _verdict(conclusion="加碼", pressure=[_hit("日", "MA35")]),
+            "60分": _verdict(conclusion="加碼", pressure=[]),
+        }
+        cfg = _cfg()
+        mode_cfg = RULES["watch_rules"]["combine_timeframes_mode"]
+        original_mode = mode_cfg.get("mode")
+        try:
+            for mode in ("legacy", "day_60m_primary"):
+                mode_cfg["mode"] = mode
+                cfg["enabled"] = True
+                on = sd.combine_timeframes(verdicts)["最終建議"]
+                cfg["enabled"] = False
+                off = sd.combine_timeframes(verdicts)["最終建議"]
+                assert on == off, f"模式={mode} 最終建議被改變了：{on!r} vs {off!r}"
+                assert sd.classify_final(on) == sd.classify_final(off)
+        finally:
+            cfg["enabled"] = True
+            mode_cfg["mode"] = original_mode
+
+    def test_單週期也會跑跨週期壓制hook(self):
+        """2026-12-13修正：原本len(verdicts)==1的早退路徑在mode分派與
+        _cross_tf_add_pressure hook之前就return掉了，等於單週期（資料最少、
+        最該誠實降級的情形）反而完全沒機會掛「無法驗證」但書。
+        實際案例：pages/1_短線進場.py 兩個intraday抓取有一個落空時就會
+        只剩一個週期，走到這條。"""
+        verdicts = {"60分": _verdict(conclusion="觀望", pressure=[])}
+        result = sd.combine_timeframes(verdicts)
+        assert "跨週期加碼壓制" in result, \
+            "單週期路徑也該產生跨週期加碼壓制欄位（ladder要掃日線但沒資料）"
+        info = result["跨週期加碼壓制"]["依進場週期"]["60分"]
+        assert info["unverified_tfs"] == ["日"]
+        assert any("無法驗證" in c for c in result["各週期明細"]["60分"]["但書"])
+
+    def test_單週期路徑最終建議仍是verdict的conclusion(self):
+        """Fix 3 的硬性約束：單週期路徑的「最終建議」必須還是
+        verdicts[only_tf].conclusion 本身，一個字不能多也不能少——不能因為
+        掛了hook就被改寫成帶括號附註或別的字串。"""
+        v = _verdict(conclusion="加碼", pressure=[])
+        result = sd.combine_timeframes({"60分": v})
+        assert result["最終建議"] == "加碼"
+        assert result["最終建議"] == v.conclusion
+
+    def test_單週期路徑不mutate_verdict的caveats(self):
+        """跟多週期路徑同樣的硬性約束，單週期路徑也不能把但書append回
+        Verdict.caveats本身。"""
+        v = _verdict(conclusion="觀望", pressure=[])
+        sd.combine_timeframes({"60分": v})
+        assert v.caveats == [], f"單週期路徑污染了Verdict.caveats：{v.caveats}"
+
+    def test_單週期路徑開關關閉時結論不變(self):
+        """單週期路徑補跑hook後，caveat-only的保證一樣要在這條路徑上成立：
+        enabled on/off 最終建議必須完全一樣。"""
+        v = _verdict(conclusion="加碼", pressure=[])
+        cfg = _cfg()
+        try:
+            cfg["enabled"] = True
+            on = sd.combine_timeframes({"60分": v})["最終建議"]
+            cfg["enabled"] = False
+            off = sd.combine_timeframes({"60分": v})["最終建議"]
+        finally:
+            cfg["enabled"] = True
+        assert on == off == "加碼"
