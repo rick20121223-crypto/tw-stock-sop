@@ -141,11 +141,130 @@ class TestDetect:
         """caveat-only 的核心保證：開/關這個偵測，結論與分數必須完全一樣。"""
         df = _make_df("60分", drift=-0.5)
         cfg = _cfg()
-        cfg["enabled"] = True
-        on = sd.evaluate_timeframe(df, "60分")
-        cfg["enabled"] = False
-        off = sd.evaluate_timeframe(df, "60分")
-        cfg["enabled"] = True
+        try:
+            cfg["enabled"] = True
+            on = sd.evaluate_timeframe(df, "60分")
+            cfg["enabled"] = False
+            off = sd.evaluate_timeframe(df, "60分")
+        finally:
+            cfg["enabled"] = True
         assert on.conclusion == off.conclusion
         assert on.score == off.score
         assert on.caveats == off.caveats, "偵測層本身不掛caveat，但書是combine層才加"
+
+
+def _verdict(conclusion="觀望", pressure=None) -> sd.Verdict:
+    return sd.Verdict(conclusion=conclusion, confidence="中", score=0.0,
+                       reasons=[], caveats=[], overhead_ma_pressure=pressure)
+
+
+def _hit(tf: str, ma_col: str, gap_pct: float = 3.2) -> dict:
+    return {"timeframe": tf, "ma_col": ma_col, "ma_value": 103.2, "close": 100.0,
+             "gap_pct": gap_pct, "slope": "下彎"}
+
+
+class TestCrossTf:
+    def test_上層日線有下彎均線壓著就記一筆並生成但書(self):
+        verdicts = {
+            "日": _verdict(pressure=[_hit("日", "MA35")]),
+            "60分": _verdict(pressure=[]),
+        }
+        out = sd._cross_tf_add_pressure(verdicts, _cfg())
+        info = out["依進場週期"]["60分"]
+        assert [h["ma_col"] for h in info["pressure"]] == ["MA35"]
+        assert info["unverified_tfs"] == []
+        assert info["但書"], "命中壓制要生成白話但書"
+        assert "不加碼" in info["但書"][0]
+
+    def test_只取ladder列出的均線(self):
+        """日線240MA 不在 ladder 裡（老師明確說日線不設240MA），要被過濾掉。"""
+        verdicts = {
+            "日": _verdict(pressure=[_hit("日", "MA240"), _hit("日", "MA35")]),
+            "60分": _verdict(pressure=[]),
+        }
+        out = sd._cross_tf_add_pressure(verdicts, _cfg())
+        cols = [h["ma_col"] for h in out["依進場週期"]["60分"]["pressure"]]
+        assert cols == ["MA35"], f"MA240 不該通過 ladder 過濾，實際：{cols}"
+
+    def test_缺上層週期資料要誠實降級不可靜默放行(self):
+        """短線進場頁只有60分/5分、沒有日線——不可以當成「沒有壓制」。"""
+        verdicts = {"60分": _verdict(pressure=[])}
+        out = sd._cross_tf_add_pressure(verdicts, _cfg())
+        info = out["依進場週期"]["60分"]
+        assert info["unverified_tfs"] == ["日"]
+        assert info["但書"], "缺資料也要生成但書"
+        assert "無法驗證" in info["但書"][0]
+
+    def test_快照是None也算無法驗證(self):
+        """偵測沒跑（None）跟確認沒壓制（[]）不一樣。"""
+        verdicts = {"60分": _verdict(pressure=None), "日": _verdict(pressure=None)}
+        out = sd._cross_tf_add_pressure(verdicts, _cfg())
+        assert "日" in out["依進場週期"]["60分"]["unverified_tfs"]
+
+    def test_ladder還pending的進場週期只記規則未定不生成但書(self):
+        verdicts = {"日": _verdict(pressure=[])}
+        out = sd._cross_tf_add_pressure(verdicts, _cfg())
+        assert out["規則未定週期"] == ["日"]
+        assert "日" not in out.get("依進場週期", {}), \
+            "pending 是規則未定、不是資料問題，不生成使用者可見但書"
+
+    def test_不限定結論觀望也照記(self):
+        verdicts = {
+            "日": _verdict(conclusion="賣出減碼", pressure=[_hit("日", "MA35")]),
+            "60分": _verdict(conclusion="觀望", pressure=[]),
+        }
+        out = sd._cross_tf_add_pressure(verdicts, _cfg())
+        assert out["依進場週期"]["60分"]["pressure"], \
+            "本輪是蒐集與透明，不是否決，不該限定 conclusion"
+
+    def test_關閉開關回空dict(self):
+        cfg = _cfg()
+        cfg["enabled"] = False
+        try:
+            assert sd._cross_tf_add_pressure({"60分": _verdict()}, cfg) == {}
+        finally:
+            cfg["enabled"] = True
+
+
+class TestCombineIntegration:
+    def test_combine結果多出top_level欄位(self):
+        verdicts = {
+            "日": _verdict(pressure=[_hit("日", "MA35")]),
+            "60分": _verdict(pressure=[]),
+        }
+        result = sd.combine_timeframes(verdicts)
+        assert "跨週期加碼壓制" in result
+
+    def test_但書進了各週期明細(self):
+        verdicts = {
+            "日": _verdict(pressure=[_hit("日", "MA35")]),
+            "60分": _verdict(pressure=[]),
+        }
+        result = sd.combine_timeframes(verdicts)
+        assert any("不加碼" in c for c in result["各週期明細"]["60分"]["但書"])
+
+    def test_不可以mutate_verdict的caveats(self):
+        """detail[tf]["但書"] 跟 Verdict.caveats 本來是同一個list物件，
+        combine 層必須重新綁新list，不可以 append。"""
+        v60 = _verdict(pressure=[])
+        verdicts = {"日": _verdict(pressure=[_hit("日", "MA35")]), "60分": v60}
+        sd.combine_timeframes(verdicts)
+        assert v60.caveats == [], \
+            f"Verdict.caveats 被 combine 層污染了：{v60.caveats}"
+
+    def test_最終建議完全不變(self):
+        """caveat-only 的核心保證。"""
+        verdicts = {
+            "日": _verdict(conclusion="加碼", pressure=[_hit("日", "MA35")]),
+            "60分": _verdict(conclusion="加碼", pressure=[]),
+        }
+        cfg = _cfg()
+        try:
+            cfg["enabled"] = True
+            on = sd.combine_timeframes(verdicts)["最終建議"]
+            cfg["enabled"] = False
+            off = sd.combine_timeframes(verdicts)["最終建議"]
+        finally:
+            cfg["enabled"] = True
+        assert on == off, f"最終建議被改變了：{on!r} vs {off!r}"
+        assert sd.classify_final(on) == sd.classify_final(off)

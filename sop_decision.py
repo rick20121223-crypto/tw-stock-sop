@@ -2762,6 +2762,93 @@ def _combine_timeframes_day_60m_primary(verdicts: Dict[str, Verdict], detail: di
     return {"最終建議": "觀望", "各週期明細": detail}
 
 
+# ------------------------------------------------------------------
+# 跨週期上方均線壓制彙整（caveat-only）
+# ------------------------------------------------------------------
+# 2026-12-12新增。這裡就是 sop_rules.yaml first_gen_ma (a) 那條 ⚠️⚠️ 註記
+# 指定的落點：「加碼否決就不能住在 evaluate_timeframe 裡，得往上搬到
+# combine_timeframes」——只有這一層同時拿到各週期的結果。
+#
+# 老師 (a) ⭐⭐：現在在看5分或60分準備進場／搶反彈時，不能只掃當下週期，
+# 還要往上掃 60分 與日線有沒有下彎均線壓在頭上。scan_ladder 就是「哪個進場
+# 週期要往上掃哪些週期的哪幾條均線」。
+#
+# 三種結果刻意分開記，不混成一個 bool：
+#   pressure        ：命中的壓制均線
+#   unverified_tfs  ：ladder 要掃、但這次判讀沒有那個週期的資料（或快照是
+#                     None）→ **誠實降級**，明寫無法驗證。絕對不可以靜默
+#                     當成沒壓制——靜默放行才是危險的那個方向。
+#                     實際案例：pages/1_短線進場.py 只抓60分/5分，沒有日線。
+#   pending_tfs     ：ladder 還是 pending（老師沒講日線/週線往上掃什麼）→
+#                     規則未定，不是資料問題，不生成使用者可見但書。
+#
+# ⚠️ 本輪 veto_mode 固定 "caveat_only"：只回傳記錄與但書字串，不改任何結論、
+#    不動「最終建議」。
+# ------------------------------------------------------------------
+def _cross_tf_add_pressure(verdicts: Dict[str, Verdict], cfg: dict) -> dict:
+    if not cfg.get("enabled", False):
+        return {}
+    ladder_cfg = cfg.get("scan_ladder") or {}
+
+    by_entry_tf: Dict[str, dict] = {}
+    pending_entry_tfs: List[str] = []
+
+    for entry_tf in verdicts:
+        entry = ladder_cfg.get(entry_tf)
+        if not isinstance(entry, dict):
+            continue                      # 這個週期沒有 ladder 設定，略過
+        ladder = entry.get("value")
+        if entry.get("status") == "pending" or not ladder:
+            pending_entry_tfs.append(entry_tf)
+            continue
+
+        pressure: List[dict] = []
+        unverified: List[str] = []
+        for upper_tf, periods in ladder.items():
+            upper = verdicts.get(upper_tf)
+            snapshot = upper.overhead_ma_pressure if upper is not None else None
+            if snapshot is None:
+                unverified.append(upper_tf)
+                continue
+            wanted = {f"MA{p}" for p in periods}
+            pressure.extend(h for h in snapshot if h["ma_col"] in wanted)
+
+        caveats = _cross_tf_add_pressure_caveats(pressure, unverified)
+        if pressure or unverified:
+            by_entry_tf[entry_tf] = {
+                "pressure": pressure,
+                "unverified_tfs": unverified,
+                "但書": caveats,
+            }
+
+    if not by_entry_tf and not pending_entry_tfs:
+        return {}
+    return {"依進場週期": by_entry_tf, "規則未定週期": pending_entry_tfs}
+
+
+def _cross_tf_add_pressure_caveats(pressure: List[dict],
+                                    unverified: List[str]) -> List[str]:
+    """把壓制結果轉成白話但書。PRODUCT.md 原則5：給不熟技術指標的家人/朋友
+    看的結論要有白話說明，不能只丟均線數字。"""
+    out = []
+    if pressure:
+        detail = "、".join(
+            f"{h['timeframe']}{h['ma_col']}在收盤上方{h['gap_pct']}%"
+            for h in pressure
+        )
+        out.append(
+            f"⚠️ 上方還有{len(pressure)}條下彎均線壓著（{detail}），"
+            "小均線打不贏大均線，依但丁老師規則不加碼"
+            "（僅提示，本輪不改變結論）"
+        )
+    if unverified:
+        out.append(
+            f"本次判讀沒有{'、'.join(unverified)}週期的資料，無法驗證上層是否有"
+            "下彎均線壓制——這不等於沒有壓制，加碼前請自行確認上層週期"
+        )
+    return out
+
+
 def combine_timeframes(verdicts: Dict[str, Verdict]) -> dict:
     if not verdicts:
         return {"最終建議": "資料不足，無法判讀", "各週期明細": {}}
@@ -2779,8 +2866,28 @@ def combine_timeframes(verdicts: Dict[str, Verdict]) -> dict:
 
     mode_cfg = RULES["watch_rules"].get("combine_timeframes_mode", {})
     if mode_cfg.get("mode") == "day_60m_primary":
-        return _combine_timeframes_day_60m_primary(verdicts, detail, mode_cfg)
-    return _combine_timeframes_legacy(verdicts, detail)
+        result = _combine_timeframes_day_60m_primary(verdicts, detail, mode_cfg)
+    else:
+        result = _combine_timeframes_legacy(verdicts, detail)
+
+    # ---- 2026-12-12新增：跨週期上方均線壓制（caveat-only）。兩個 combine
+    # 模式共用同一個掛點，不在各自的 _combine_timeframes_* 內部各寫一份。
+    # 刻意只動 result 的新欄位與 detail 的但書，「最終建議」一個字都不改
+    # ——classify_final() 是純字串比對，動它就會改變 signal_log.csv 的分類。
+    pressure = _cross_tf_add_pressure(
+        verdicts,
+        RULES.get("entry_rules", {}).get("add_position", {}).get(
+            "overhead_ma_pressure", {}))
+    if pressure:
+        result["跨週期加碼壓制"] = pressure
+        for entry_tf, info in pressure.get("依進場週期", {}).items():
+            if info["但書"] and entry_tf in detail:
+                # ⚠️ 重新綁一個新 list，**不是 append**：detail[tf]["但書"] 跟
+                # Verdict.caveats 是同一個 list 物件（上面 detail 是用
+                # v.caveats 直接建的），append 會回頭改到上游的 Verdict，
+                # 呼叫端就會看到跟自己算出來的不一致。
+                detail[entry_tf]["但書"] = list(detail[entry_tf]["但書"]) + info["但書"]
+    return result
 
 
 # ------------------------------------------------------------------
