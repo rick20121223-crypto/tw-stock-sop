@@ -25,16 +25,25 @@ KEYWORD = "拉回，收盤站回今開之上"
 
 
 def _build_df(last_open_pct, last_low_pct, last_close_pct,
-               n=300, base=100.0, slope=0.3):
-    """前面造一段趨勢，最後一根K棒用指定的開/低/收（相對前一根收盤的%）。"""
+               n=300, base=100.0, slope=0.3, prior_crash=True):
+    """前面造一段趨勢，最後一根K棒用指定的開/低/收（相對前一根收盤的%）。
+
+    prior_crash=True（預設）會讓**前一根**K棒收黑且跌幅達3%——2026-12-12
+    回測後這是觸發的必要條件（無條件套用時觸發率37%、沒有鑑別力，見
+    sop_rules.yaml 該區塊的回測數字）。設False可驗證「前一日沒急殺就不
+    觸發」。"""
     closes = [base + i * slope for i in range(n - 1)]
     prev = closes[-1]
     o = prev * (1 + last_open_pct)
     lo = prev * (1 + last_low_pct)
     c = prev * (1 + last_close_pct)
+    opens = list(closes)
+    if prior_crash:
+        # 前一根（索引 n-2）做成收黑3%：開盤拉高到 close/0.97
+        opens[-1] = closes[-1] / 0.97
     df = pd.DataFrame({
         "date": pd.date_range("2025-01-01", periods=n),
-        "open": closes + [o],
+        "open": opens + [o],
         "max": [x + 0.5 for x in closes] + [max(o, c) + 0.2],
         "min": [x - 0.5 for x in closes] + [lo],
         "close": closes + [c],
@@ -83,6 +92,31 @@ def test_盤中沒跌破今開不提示():
     print("✅ 盤中沒跌破今開時，正確不提示")
 
 
+def test_前一日沒急殺就不觸發():
+    """2026-12-12回測後加的情境過濾：無條件套用時觸發率37%、跟baseline沒有
+    差別，所以限縮到課程實際講的「急殺隔天」。這條鎖住那個限縮。"""
+    df = _build_df(last_open_pct=0.0, last_low_pct=-0.02, last_close_pct=0.005,
+                    prior_crash=False)
+    latest = df.iloc[-1]
+    assert latest["min"] < latest["open"] and latest["close"] >= latest["open"], \
+        "前置：型態本身該成立（只差前一日沒急殺）"
+    assert not _hits(df), "前一日沒急殺時不該觸發"
+    print("✅ 型態成立但前一日沒急殺 → 正確不觸發（限縮到課程脈絡）")
+
+
+def test_關掉情境過濾可退回舊行為():
+    """requires_prior_crash=false 退回2026-12-12之前的無條件行為，供對照。"""
+    df = _build_df(last_open_pct=0.0, last_low_pct=-0.02, last_close_pct=0.005,
+                    prior_crash=False)
+    cfg = RULES["indicators"]["four_key_prices"]["open_recovery_caveat"]
+    cfg["requires_prior_crash"] = False
+    try:
+        assert len(_hits(df)) == 1, "關掉過濾後該退回無條件觸發"
+        print("✅ 關掉 requires_prior_crash 後，正確退回舊的無條件行為")
+    finally:
+        cfg["requires_prior_crash"] = True
+
+
 def test_disabled_flag_suppresses():
     df = _build_df(last_open_pct=0.0, last_low_pct=-0.02, last_close_pct=0.005)
     cfg = RULES["indicators"]["four_key_prices"]["open_recovery_caveat"]
@@ -124,6 +158,8 @@ if __name__ == "__main__":
     test_收盤剛好等於今開也算站回()
     test_收盤仍在今開之下不提示()
     test_盤中沒跌破今開不提示()
+    test_前一日沒急殺就不觸發()
+    test_關掉情境過濾可退回舊行為()
     test_disabled_flag_suppresses()
     test_does_not_affect_conclusion_or_score()
     test_不要求爆量()

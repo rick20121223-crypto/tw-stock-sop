@@ -268,6 +268,20 @@ def _detect_open_recovery(df: pd.DataFrame, tf: str, latest: pd.Series) -> Optio
     if not (today_low < today_open and close >= today_open):
         return None
 
+    # 2026-12-12回測後加的情境過濾：無條件套用時觸發率37%、跟baseline沒有
+    # 差別（詳見sop_rules.yaml該區塊的回測數字）。課程講這句話的脈絡是
+    # 「急殺隔天」，限縮回那個情境後觸發率降到約7.8%且優於baseline。
+    if cfg.get("requires_prior_crash", True):
+        if len(df) < 2:
+            return None
+        prev = df.iloc[-2]
+        prev_open, prev_close = prev.get("open"), prev.get("close")
+        if pd.isna(prev_open) or pd.isna(prev_close) or not prev_open:
+            return None
+        prev_change = float(prev_close) / float(prev_open) - 1
+        if prev_change > cfg.get("prior_crash_pct", -0.02):
+            return None
+
     return {"open": float(today_open), "low": float(today_low), "close": float(close)}
 
 

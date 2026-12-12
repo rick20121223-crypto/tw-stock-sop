@@ -71,9 +71,12 @@ def _analyze_one(name: str, code: str, market: str, api_token: str, months: int)
                 vol_ratio = float(df.iloc[i]["volume"]) / float(vols.mean())
             # 前一日是否急殺（收黑且跌幅≥2%）
             prev_drop = None
-            if i >= 1 and pd.notna(df.iloc[i - 1]["close"]) and pd.notna(df.iloc[i - 1]["open"]):
+            if i >= 1:
                 prev = df.iloc[i - 1]
-                prev_drop = float(prev["close"]) / float(prev["open"]) - 1
+                # 2026-12-12修：原本沒擋 prev["open"]==0，三檔（7792/5347/4977）
+                # 因此整檔以 "float division by zero" 靜默失敗、資料被丟掉。
+                if pd.notna(prev["close"]) and pd.notna(prev["open"]) and prev["open"]:
+                    prev_drop = float(prev["close"]) / float(prev["open"]) - 1
 
             row = {"name": name, "code": code, "date": as_of,
                    "dip_pct": (detail["open"] - detail["low"]) / detail["open"],
