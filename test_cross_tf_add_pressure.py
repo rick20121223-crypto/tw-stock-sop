@@ -51,7 +51,9 @@ class TestYamlConfig:
         TestDailyLadder），scan_ladder 四個 rung 現在全部 resolved。這個測試
         改守剩下的兩題——它們才是現在「老師沒講」的部分。"""
         cfg = _cfg()
-        for key in ("scan_own_timeframe_pending", "scan_intraday_to_weekly_pending"):
+        # 2026-12-13（第二批）：scan_own_timeframe_pending 已由老師答掉
+        # （5分要掃自己週期，見 TestMin5OwnTimeframe），只剩掃到週線這題。
+        for key in ("scan_intraday_to_weekly_pending",):
             assert cfg[key]["status"] == "pending", f"{key} 還沒問到答案"
             assert cfg[key]["value"] is None, f"{key} 不准自己填一個看起來合理的值"
             assert cfg[key]["todo"], "pending 必須帶 todo 說明要問老師什麼"
@@ -67,9 +69,11 @@ class TestYamlConfig:
     def test_pending的ladder會進add_position的缺參數清單(self):
         """pending_guard 本來就該把這兩個 entry 算成 add_position 還缺的參數。"""
         missing = sd.collect_pending_entry_params("add_position")
-        for key in ("scan_own_timeframe_pending", "scan_intraday_to_weekly_pending"):
+        for key in ("scan_intraday_to_weekly_pending",):
             assert any(f"overhead_ma_pressure.{key}" in p for p in missing), \
                 f"pending 的 {key} 應該被 collect_pending_entry_params 掃到，實際：{missing}"
+        assert not any("scan_own_timeframe_pending" in p for p in missing), \
+            "scan_own_timeframe_pending 已結案，不該還在缺漏清單裡"
 
 
 def _make_df(tf: str, drift: float, n: int = 400) -> pd.DataFrame:
@@ -453,3 +457,44 @@ class TestDailyLadder:
         out = sd._cross_tf_add_pressure(verdicts, _cfg())
         cols = [h["ma_col"] for h in out["依進場週期"]["日"]["pressure"]]
         assert cols == ["MA60"], f"MA240 不該通過 ladder，實際：{cols}"
+
+
+# ==================================================================
+# 2026-12-13（第二批）：使用者提供老師對「5分進場要不要掃自己週期」的說明
+# ——要掃，而且順序是 20MA ➔ 60MA ➔ 240~300MA 三道關卡：
+#   5分20MA   先行試單門檻（搶反彈/積極試單先看它站不站得穩）
+#   5分60MA   近端加減碼關卡（連它也站穩＝短線轉折成型）
+#   5分240~300MA 浮動多空區間／近端大天花板（還壓在上方且測試沒站上去就是反壓）
+# 語意剛好對上本偵測器：只記「在收盤之上且下彎」的均線＝還沒突破的關卡。
+# ==================================================================
+class TestMin5OwnTimeframe:
+    def test_五分ladder含自己週期三道關卡(self):
+        value = _cfg()["scan_ladder"]["5分"]["value"]
+        assert value["5分"] == [20, 60, 240, 300], \
+            "老師：5分進場先掃自己週期的 20MA → 60MA → 240~300MA"
+
+    def test_五分仍保留往上掃60分與日線(self):
+        """新增自己週期不可以把原本的跨週期 rung 擠掉。"""
+        value = _cfg()["scan_ladder"]["5分"]["value"]
+        assert value["60分"] == [60, 120, 240]
+        assert value["日"] == [20, 35, 60, 120]
+
+    def test_自己週期的pending已結案(self):
+        assert _cfg()["scan_own_timeframe_pending"]["status"] == "resolved"
+
+    def test_掃到週線那題仍未結案(self):
+        """老師這次講的鏈條是 5分→30分→60分→日線，**沒有提到週線**。
+        不可以把「一路往上掃」讀成包含週線——那是推論不是他的話。"""
+        entry = _cfg()["scan_intraday_to_weekly_pending"]
+        assert entry["status"] == "pending"
+        assert entry["value"] is None
+
+    def test_五分進場會掃到自己週期的壓制(self):
+        verdicts = {
+            "5分": _verdict(pressure=[_hit("5分", "MA20"), _hit("5分", "MA300")]),
+            "60分": _verdict(pressure=[]),
+            "日": _verdict(pressure=[]),
+        }
+        out = sd._cross_tf_add_pressure(verdicts, _cfg())
+        cols = [h["ma_col"] for h in out["依進場週期"]["5分"]["pressure"]]
+        assert cols == ["MA20", "MA300"], f"5分自己的20MA/300MA都該算，實際：{cols}"
