@@ -125,14 +125,33 @@ def entry_rules_pending_report() -> Dict[str, List[str]]:
 
 
 def entry_rules_pending_messages() -> List[str]:
-    """把 entry_rules_pending_report() 轉成可直接顯示的字串清單。"""
-    template = RULES.get("entry_rules", {}).get("pending_guard", {}).get(
+    """把「這條規則為什麼還不會產生訊號」轉成可直接顯示的字串清單。
+
+    2026-12-13 起分兩種理由，不要混為一談：
+      ①缺參數（老師還沒答）→ pending_guard 擋住，列出缺哪幾個
+      ②參數齊了但**規則偵測邏輯還沒實作**（程式沒做）→ implemented: false
+    trial 在 2026-12-13 參數填齊之後就是情形②。少了這個分支，Dashboard 的
+    警告會直接消失、使用者會合理推論「試單規則上線了」，但它其實什麼都還
+    沒做（全repo沒有任何地方產生試單訊號）。
+    """
+    entry_cfg = RULES.get("entry_rules", {})
+    template = entry_cfg.get("pending_guard", {}).get(
         "message_template", "規則待確認：缺 {params} 參數")
     labels = {"trial": "試單", "add_position": "加碼"}
-    return [
-        f"{labels.get(rule, rule)}｜" + template.format(params="、".join(missing))
-        for rule, missing in entry_rules_pending_report().items()
-    ]
+
+    messages = []
+    report = entry_rules_pending_report()
+    for rule in _ENTRY_RULE_DEPENDENCIES:
+        label = labels.get(rule, rule)
+        missing = report.get(rule)
+        if missing:
+            messages.append(f"{label}｜" + template.format(params="、".join(missing)))
+        elif not entry_cfg.get(rule, {}).get("implemented", False):
+            messages.append(
+                f"{label}｜參數已向老師確認齊全，但規則的偵測邏輯尚未實作，"
+                "目前仍不會產生訊號"
+            )
+    return messages
 
 
 @dataclass

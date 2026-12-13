@@ -117,9 +117,11 @@ st.caption(
 # 2026-12-06新增。sop_rules.yaml的entry_rules區塊裡老師還沒給的參數都是
 # status: pending，只要還有pending，那兩條規則就不產生訊號——在Dashboard
 # 明講缺哪幾個，不要讓使用者以為試單/加碼規則已經在跑了。
+# 2026-12-13起訊息有兩種理由：還缺參數（老師沒答）／參數齊了但偵測邏輯還沒
+# 實作（程式沒做）。理由寫在各規則那一行，所以標題不再寫死「參數待確認」。
 _entry_pending = entry_rules_pending_messages()
 if _entry_pending:
-    st.warning("🚧 但丁老師新增的進場規則尚未啟用（參數待向老師確認，期間不會產生試單/加碼訊號）：\n\n"
+    st.warning("🚧 但丁老師新增的進場規則尚未啟用（期間不會產生試單/加碼訊號，各自的理由如下）：\n\n"
                 + "\n\n".join(f"- {m}" for m in _entry_pending))
 
 if not api_token:

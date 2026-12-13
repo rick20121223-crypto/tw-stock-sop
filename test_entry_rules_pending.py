@@ -24,9 +24,20 @@ def _fill(cfg: dict) -> dict:
 
 
 class TestPendingGate:
-    def test_目前兩條規則都還沒放行(self):
-        assert sd.entry_rule_ready("trial") is False
-        assert sd.entry_rule_ready("add_position") is False
+    def test_目前兩條規則都還不會產生訊號(self):
+        """2026-12-13起兩條規則「不會產生訊號」的理由不同，分開斷言：
+        trial 的參數已經全部問到答案（entry_rule_ready=True），但偵測邏輯
+        還沒實作（implemented: false）；add_position 則還卡在缺參數。
+        共通點是兩條都還不會產生訊號——這才是這條測試要鎖的東西。"""
+        entry_cfg = sd.RULES["entry_rules"]
+        assert sd.entry_rule_ready("trial") is True, "參數已齊"
+        assert entry_cfg["trial"]["implemented"] is False, "但偵測邏輯沒寫"
+        assert sd.entry_rule_ready("add_position") is False, "還缺參數"
+        assert entry_cfg["add_position"]["implemented"] is False
+        # 兩條都必須還出現在「不會產生訊號」的提示清單裡
+        messages = sd.entry_rules_pending_messages()
+        assert any(m.startswith("試單｜") for m in messages)
+        assert any(m.startswith("加碼｜") for m in messages)
 
     def test_缺的參數清單有列出來且不含已決定的值(self):
         trial_missing = sd.collect_pending_entry_params("trial")
@@ -36,13 +47,16 @@ class TestPendingGate:
         # 而且每一項都必須落在該規則宣告的依賴範圍內（trial 自己、sizing的
         # trial_pct、ma_naming、ma_projection_bars），這才是這條測試真正要
         # 鎖的東西。
-        assert trial_missing, "trial 還沒全部填齊，清單不該是空的"
+        # 2026-12-13：trial 的參數已經全部結案，清單變成空的——所以不再斷言
+        # 它非空（那正是「結案一題就紅一次」的同一類脆弱斷言）。改成：清單
+        # 裡有東西的話，每一項都必須落在宣告的依賴範圍內。
         allowed_prefixes = ("trial.", "sizing.trial_pct", "ma_naming.", "ma_projection_bars")
         for m in trial_missing:
             assert m.startswith(allowed_prefixes), f"{m} 不在 trial 宣告的依賴範圍內"
         # 已經結案的題目不該再出現（老師回答或使用者決定過的）：
         for resolved in ("crash_definition", "stand_above_20ma", "short_term_account",
-                          "min5_240_300_zone", "failure_exit", "trial_pct"):
+                          "min5_240_300_zone", "failure_exit", "trial_pct",
+                          "swing_account", "daily_mtm_unused", "teacher_label_to_program"):
             assert not any(resolved in m for m in trial_missing), \
                 f"{resolved} 已結案，不該還在缺漏清單裡"
         # 不再斷言 ma_projection_bars / teacher_label_to_program 仍在清單裡
@@ -79,16 +93,20 @@ class TestPendingGate:
     def test_顯示訊息含規則名稱與缺的參數(self):
         messages = sd.entry_rules_pending_messages()
         assert len(messages) == 2
-        assert any(m.startswith("試單｜規則待確認：缺 ") for m in messages)
-        assert any(m.startswith("加碼｜規則待確認：缺 ") for m in messages)
-        # 不綁特定參數名：每則訊息必須至少提到該規則**當下**真正還缺的某個
-        # 參數（結案一題就要改一次斷言的寫法已經踩過三次）。
+        # 2026-12-13起訊息有兩種理由，依該規則當下的狀態決定要出現哪一種：
+        #   還缺參數   → 「規則待確認：缺 ○○ 參數」，且必須提到真正還缺的某個
+        #   參數齊了   → 「參數已向老師確認齊全，但規則的偵測邏輯尚未實作」
         for rule, prefix in (("trial", "試單｜"), ("add_position", "加碼｜")):
             missing = sd.collect_pending_entry_params(rule)
             msg = next(m for m in messages if m.startswith(prefix))
-            names = [p.split(".")[-1] for p in missing]
-            assert any(n in msg for n in names), \
-                f"{prefix}的訊息沒提到任何真正還缺的參數：{msg}"
+            if missing:
+                assert msg.startswith(f"{prefix}規則待確認：缺 "), msg
+                names = [p.split(".")[-1] for p in missing]
+                assert any(n in msg for n in names), \
+                    f"{prefix}的訊息沒提到任何真正還缺的參數：{msg}"
+            else:
+                assert "尚未實作" in msg, \
+                    f"{prefix}參數已齊，理由該講「沒實作」而不是「缺參數」：{msg}"
 
     def test_參數填齊後閘門放行(self, monkeypatch):
         rules = copy.deepcopy(sd.RULES)
@@ -112,8 +130,10 @@ class TestPendingGate:
         rules = copy.deepcopy(sd.RULES)
         rules["entry_rules"]["pending_guard"]["enabled"] = False
         monkeypatch.setattr(sd, "RULES", rules)
-        assert sd.collect_pending_entry_params("trial")  # 還是有缺
-        assert sd.entry_rule_ready("trial") is True      # 但閘門被關掉了
+        # 2026-12-13：改用 add_position——trial 的參數已經全部結案，拿它當
+        # 「還有pending」的樣本已經不成立。
+        assert sd.collect_pending_entry_params("add_position")  # 還是有缺
+        assert sd.entry_rule_ready("add_position") is True      # 但閘門被關掉了
 
 
 class TestYamlStillPending:
@@ -137,3 +157,42 @@ class TestYamlStillPending:
         for path, node in pending:
             assert node.get("value") is None, f"{path} 被填了預設值：{node.get('value')!r}"
             assert node.get("todo"), f"{path} 缺少 todo 說明"
+
+
+# ==================================================================
+# 2026-12-13：trial 的最後一個待填參數（timeframes.swing_account）由老師答掉
+# 之後，trial 的 pending 清單會變成空的——但**試單規則的偵測邏輯從來沒有
+# 實作過**（全 repo 沒有任何地方產生試單訊號，entry_rules_* 只被 home.py 與
+# pages/3 拿來顯示提示）。如果只靠「有沒有 pending 參數」決定要不要示警，
+# Dashboard 那行警告會直接消失，使用者會合理推論「試單規則上線了」。
+# 所以加一個獨立的 implemented 旗標，把「老師沒答」跟「程式沒做」分開講。
+# ==================================================================
+class TestImplementedFlag:
+    def test_兩條規則都標記為尚未實作(self):
+        cfg = sd.RULES["entry_rules"]
+        for rule in ("trial", "add_position"):
+            assert cfg[rule]["implemented"] is False, \
+                f"{rule} 的偵測邏輯還沒寫，不可以標成已實作"
+
+    def test_參數齊了但沒實作仍然要示警(self):
+        """trial 現在參數已齊（swing_account 已結案），但規則沒實作，
+        所以還是必須出現在提示清單裡——只是理由不同。"""
+        assert sd.collect_pending_entry_params("trial") == [], \
+            "前置：trial 的參數應該已經全部填齊"
+        messages = sd.entry_rules_pending_messages()
+        trial_msgs = [m for m in messages if m.startswith("試單")]
+        assert trial_msgs, "參數齊了但規則沒實作，不可以就這樣安靜消失"
+        assert "尚未實作" in trial_msgs[0], \
+            f"理由要講清楚是「沒實作」不是「缺參數」，實際：{trial_msgs[0]}"
+
+    def test_缺參數的規則理由仍然是缺參數(self):
+        add_msgs = [m for m in sd.entry_rules_pending_messages()
+                    if m.startswith("加碼")]
+        assert add_msgs
+        assert "缺" in add_msgs[0], f"加碼還缺參數，理由該講缺參數：{add_msgs[0]}"
+
+    def test_entry_rule_ready仍然看參數不看實作(self):
+        """entry_rule_ready 的語意是「參數齊不齊」，不要把 implemented 混進去
+        ——兩件事分開才查得出是哪一邊卡住。"""
+        assert sd.entry_rule_ready("trial") is True, "參數齊了就該是 True"
+        assert sd.entry_rule_ready("add_position") is False, "還缺5項"

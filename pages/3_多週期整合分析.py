@@ -124,7 +124,7 @@ st.caption(
 # 只要entry_rules底下還有status: pending的參數，那兩條規則就不產生訊號。
 _entry_pending = entry_rules_pending_messages()
 if _entry_pending:
-    st.warning("🚧 但丁老師新增的進場規則尚未啟用（參數待向老師確認，期間不會產生試單/加碼訊號）：\n\n"
+    st.warning("🚧 但丁老師新增的進場規則尚未啟用（期間不會產生試單/加碼訊號，各自的理由如下）：\n\n"
                 + "\n\n".join(f"- {m}" for m in _entry_pending))
 
 if not run_button and not auto_run:
