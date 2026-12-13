@@ -543,3 +543,36 @@ class TestDailyMa10Resolved:
         那條計分規則要動會改 ma_bias→score→結論，必須走對照開關＋回測。"""
         assert RULES["indicators"]["ma_step"]["second_gate_ma"] == "MA10", \
             "這條不該因為10MA結案就被順手拿掉——它是另一件要回測的事"
+
+
+class TestDailyMtmResolved:
+    """2026-12-13：daily_mtm_unused 結案。日線MTM是第三代先行/轉折指標，
+    只抓高檔與低檔的早期轉折，不看長線大趨勢。這題**只記答案、不改行為**，
+    所以這組測試守的是「行為真的沒被順手改掉」。"""
+
+    def test_問題已結案(self):
+        entry = RULES["entry_rules"]["ma_naming"]["daily_mtm_unused"]
+        assert entry["status"] == "resolved"
+        assert entry["value"]
+
+    def test_不再卡住試單與加碼(self):
+        for rule in ("trial", "add_position"):
+            assert not any("daily_mtm_unused" in m
+                           for m in sd.collect_pending_entry_params(rule))
+
+    def test_日線還沒被加進MTM適用週期(self):
+        """用途①②③任何一個要生效都得先把日線加進去，而那會改結論、必須
+        先回測。結案只是記下答案，不是授權改行為。"""
+        assert RULES["indicators"]["mtm"]["applicable_timeframes"] == ["60分"], \
+            "加日線會改結論，要走回測流程，不可因為這題結案就順手加"
+
+    def test_多方鏡像仍維持關閉(self):
+        """用途③（多頭回檔MTM翻正＝加碼點）已實作過並被回測否決。
+        ⚠️ 但那次測的是「60分＋零軸之下＋無趨勢閘門」，老師講的是
+        「日線＋MACD零軸之上＋均線有守」——條件幾乎相反，不等於老師錯。
+        要重測是另一件事，在重測有結果之前維持關閉。"""
+        cfg = RULES["indicators"]["mtm_low_golden_cross"]
+        assert cfg["enabled"] is False
+        assert cfg["applicable_timeframes"] == ["60分"]
+        assert cfg["require_below_zero"] is True, \
+            "這正是跟老師條件相反的那個過濾，保留著才看得出差異"

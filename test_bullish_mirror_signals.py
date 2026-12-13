@@ -175,14 +175,20 @@ def test_neither_affects_conclusion_or_score():
     bars = [(100.0, 100.2, 99.0, 99.2), (99.2, 100.5, 99.1, 100.3)]
     df = _build_intraday(bars)
     cfg = RULES["indicators"]
-    cfg["intraday_open_recovery"]["enabled"] = True
-    cfg["mtm_low_golden_cross"]["enabled"] = True
-    v_on = evaluate_timeframe(df, "5分")
-    cfg["intraday_open_recovery"]["enabled"] = False
-    cfg["mtm_low_golden_cross"]["enabled"] = False
-    v_off = evaluate_timeframe(df, "5分")
-    cfg["intraday_open_recovery"]["enabled"] = True
-    cfg["mtm_low_golden_cross"]["enabled"] = True
+    # 2026-12-13修：原本結尾把 mtm_low_golden_cross 還原成 True，但它的
+    # production 預設是 **False**（2026-12-10回測否決，見該區塊註解），等於
+    # 這個測試跑完會把全域 RULES 留在錯誤狀態，污染同一個 pytest session 後面
+    # 所有測試。加上沒有 try/finally，assert 一失敗更是直接留著不還原。
+    try:
+        cfg["intraday_open_recovery"]["enabled"] = True
+        cfg["mtm_low_golden_cross"]["enabled"] = True
+        v_on = evaluate_timeframe(df, "5分")
+        cfg["intraday_open_recovery"]["enabled"] = False
+        cfg["mtm_low_golden_cross"]["enabled"] = False
+        v_off = evaluate_timeframe(df, "5分")
+    finally:
+        cfg["intraday_open_recovery"]["enabled"] = True   # 預設 true
+        cfg["mtm_low_golden_cross"]["enabled"] = False    # 預設 false
 
     assert v_on.conclusion == v_off.conclusion, "不該影響conclusion"
     assert v_on.score == v_off.score, "不該影響score"
