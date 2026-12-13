@@ -500,18 +500,46 @@ class TestMin5OwnTimeframe:
         assert cols == ["MA20", "MA300"], f"5分自己的20MA/300MA都該算，實際：{cols}"
 
 
-class TestDailyMa10Conflict:
-    """2026-12-13：老師兩次說明對「日線10MA算不算壓制」給了相反處理
-    （(a) 寫 10MA可剔除；講5分跨層往上掃時又寫「日線下彎的10/20/35MA」）。
-    程式照 (a) 不含 10MA，並把矛盾登記在 existing_rules 等問老師。
-    這個測試守的是：不准有人把矛盾悄悄刪掉、或悄悄選一邊。"""
+class TestMaLabelMapping:
+    """2026-12-13：老師答出 T 標籤的意義與各週期的均線設定。
+    T ＝ 該週期的 MA 根數，直接對應、沒有換算公式；35T 與 60T 是兩條
+    獨立的線（日線上 35T＝生死線、60T＝季線）。"""
 
-    def test_矛盾有登記在existing_rules(self):
+    def test_teacher_label_to_program已結案(self):
+        entry = RULES["entry_rules"]["ma_naming"]["teacher_label_to_program"]
+        assert entry["status"] == "resolved"
+        assert entry["value"], "結案了就要有 value"
+
+    def test_不再卡住試單與加碼(self):
+        for rule in ("trial", "add_position"):
+            missing = sd.collect_pending_entry_params(rule)
+            assert not any("teacher_label_to_program" in m for m in missing), \
+                f"{rule} 不該還被這題卡著，實際：{missing}"
+
+    def test_老師的週期設定與repo算的均線對照(self):
+        """週線與5分完全一致；日線 repo 多算的 5/10/240 各有獨立用途
+        （FAST_MA / second_gate_ma / YEAR_MA 標示），不是這題的矛盾。"""
+        from stock_core import TIMEFRAME_MA_PERIODS
+        assert set(TIMEFRAME_MA_PERIODS["週"]) == {5, 20, 35}
+        assert set(TIMEFRAME_MA_PERIODS["5分"]) == {20, 60, 240, 300}
+        assert {20, 35, 60, 120} <= set(TIMEFRAME_MA_PERIODS["日"])
+
+
+class TestDailyMa10Resolved:
+    """2026-12-13：10MA 矛盾結案。老師第三次一致表態「日線剔除10MA、
+    核心是20/35/60/120」，所以日線壓制掃描不含 10MA 是對的。"""
+
+    def test_矛盾已結案(self):
         entry = (RULES["pending_questions"]["existing_rules"]
                  ["daily_ma10_in_overhead_scan"])
-        assert entry["status"] == "pending", "矛盾還沒問到答案，不准標成結案"
-        assert "10MA" in entry["todo"]
+        assert entry["status"] == "resolved"
+        assert entry["value"], "結案了就要有 value"
 
-    def test_在問到答案之前日線ladder維持不含10MA(self):
-        assert 10 not in _cfg()["scan_ladder"]["日"]["value"]["日"], \
-            "照 (a) 的清單；要改成含 10MA 必須先有老師的答覆"
+    def test_日線壓制掃描維持不含10MA(self):
+        assert 10 not in _cfg()["scan_ladder"]["日"]["value"]["日"]
+
+    def test_second_gate_ma仍是獨立未決的另一件事(self):
+        """老師說的是「核心均線清單」，沒說「不要用10MA當第二關加分」。
+        那條計分規則要動會改 ma_bias→score→結論，必須走對照開關＋回測。"""
+        assert RULES["indicators"]["ma_step"]["second_gate_ma"] == "MA10", \
+            "這條不該因為10MA結案就被順手拿掉——它是另一件要回測的事"
