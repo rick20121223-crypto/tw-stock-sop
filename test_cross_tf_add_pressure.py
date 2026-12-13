@@ -498,3 +498,20 @@ class TestMin5OwnTimeframe:
         out = sd._cross_tf_add_pressure(verdicts, _cfg())
         cols = [h["ma_col"] for h in out["依進場週期"]["5分"]["pressure"]]
         assert cols == ["MA20", "MA300"], f"5分自己的20MA/300MA都該算，實際：{cols}"
+
+
+class TestDailyMa10Conflict:
+    """2026-12-13：老師兩次說明對「日線10MA算不算壓制」給了相反處理
+    （(a) 寫 10MA可剔除；講5分跨層往上掃時又寫「日線下彎的10/20/35MA」）。
+    程式照 (a) 不含 10MA，並把矛盾登記在 existing_rules 等問老師。
+    這個測試守的是：不准有人把矛盾悄悄刪掉、或悄悄選一邊。"""
+
+    def test_矛盾有登記在existing_rules(self):
+        entry = (RULES["pending_questions"]["existing_rules"]
+                 ["daily_ma10_in_overhead_scan"])
+        assert entry["status"] == "pending", "矛盾還沒問到答案，不准標成結案"
+        assert "10MA" in entry["todo"]
+
+    def test_在問到答案之前日線ladder維持不含10MA(self):
+        assert 10 not in _cfg()["scan_ladder"]["日"]["value"]["日"], \
+            "照 (a) 的清單；要改成含 10MA 必須先有老師的答覆"
