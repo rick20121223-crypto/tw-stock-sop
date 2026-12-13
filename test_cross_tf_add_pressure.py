@@ -46,19 +46,30 @@ class TestYamlConfig:
             assert 35 not in value["60分"], "老師明確說60分不設35MA"
             assert 240 not in value["日"], "老師明確說日線不設240MA"
 
-    def test_老師沒講的週期留pending不准自己填(self):
+    def test_老師沒講的題目留pending不准自己填(self):
+        """2026-12-13：原本守的「日/週 往上掃什麼」已由老師答掉（見
+        TestDailyLadder），scan_ladder 四個 rung 現在全部 resolved。這個測試
+        改守剩下的兩題——它們才是現在「老師沒講」的部分。"""
+        cfg = _cfg()
+        for key in ("scan_own_timeframe_pending", "scan_intraday_to_weekly_pending"):
+            assert cfg[key]["status"] == "pending", f"{key} 還沒問到答案"
+            assert cfg[key]["value"] is None, f"{key} 不准自己填一個看起來合理的值"
+            assert cfg[key]["todo"], "pending 必須帶 todo 說明要問老師什麼"
+
+    def test_scan_ladder四個rung全部結案(self):
+        """5分/60分 由 2026-12-10 的說明結案，日/週 由 2026-12-13 的說明結案。"""
         ladder = _cfg()["scan_ladder"]
-        for entry_tf in ("日", "週"):
-            assert ladder[entry_tf]["status"] == "pending"
-            assert ladder[entry_tf]["value"] is None, \
-                "(a) 只講了「看5分或60分準備進場」，日線/週線往上掃什麼沒講，不准推"
-            assert ladder[entry_tf]["todo"], "pending 必須帶 todo 說明要問老師什麼"
+        assert set(ladder) == {"5分", "60分", "日", "週"}
+        for entry_tf, entry in ladder.items():
+            assert entry["status"] == "resolved", f"{entry_tf} 應已結案"
+            assert entry["value"] is not None, f"{entry_tf} 結案了就不該是 null"
 
     def test_pending的ladder會進add_position的缺參數清單(self):
         """pending_guard 本來就該把這兩個 entry 算成 add_position 還缺的參數。"""
         missing = sd.collect_pending_entry_params("add_position")
-        assert any("overhead_ma_pressure.scan_ladder" in p for p in missing), \
-            f"pending 的 ladder 應該被 collect_pending_entry_params 掃到，實際：{missing}"
+        for key in ("scan_own_timeframe_pending", "scan_intraday_to_weekly_pending"):
+            assert any(f"overhead_ma_pressure.{key}" in p for p in missing), \
+                f"pending 的 {key} 應該被 collect_pending_entry_params 掃到，實際：{missing}"
 
 
 def _make_df(tf: str, drift: float, n: int = 400) -> pd.DataFrame:
@@ -230,11 +241,25 @@ class TestCrossTf:
         assert "日" in out["依進場週期"]["60分"]["unverified_tfs"]
 
     def test_ladder還pending的進場週期只記規則未定不生成但書(self):
-        verdicts = {"日": _verdict(pressure=[])}
-        out = sd._cross_tf_add_pressure(verdicts, _cfg())
+        """2026-12-13：scan_ladder 四個 rung 現在全部 resolved，production 設定
+        裡已經沒有 pending 的 rung 可用。但這個機制仍然要能運作（下次又冒出
+        老師沒講的週期時會用到），所以改用注入一個合成的 pending rung 來測，
+        不依賴 production 設定剛好有一條還沒結案。"""
+        cfg = dict(_cfg())
+        cfg["scan_ladder"] = {"日": {"value": None, "status": "pending", "todo": "x"}}
+        out = sd._cross_tf_add_pressure({"日": _verdict(pressure=[])}, cfg)
         assert out["規則未定週期"] == ["日"]
         assert "日" not in out.get("依進場週期", {}), \
             "pending 是規則未定、不是資料問題，不生成使用者可見但書"
+
+    def test_已結案但沒有上層可掃不算規則未定(self):
+        """value={} vs value=None 的分野：前者是「確認沒有上層」（週線），
+        後者才是「還沒問老師」。用注入式 cfg 直接釘住這個分野本身。"""
+        cfg = dict(_cfg())
+        cfg["scan_ladder"] = {"週": {"value": {}, "status": "resolved"}}
+        out = sd._cross_tf_add_pressure({"週": _verdict(pressure=[])}, cfg)
+        assert out.get("規則未定週期", []) == [], \
+            "value={} 是已結案，不該被當成規則未定"
 
     def test_不限定結論觀望也照記(self):
         verdicts = {
@@ -367,3 +392,64 @@ class TestCombineIntegration:
         finally:
             cfg["enabled"] = True
         assert on == off == "加碼"
+
+
+# ==================================================================
+# 2026-12-13：使用者提供老師對「日線進場往上掃什麼」的說明後，日線與週線
+# 的 ladder 從 pending 改為 resolved。老師原話整理：
+#   ①同週期：日線由小到大掃 20MA → 35MA(生死線) → 60MA(季線) → 120MA(半年線)
+#     （10MA可剔除、日線不設240MA），另外還要往左掃平台/頸線/缺口
+#   ②跨週期：往上只掃週線的 5/20/35MA 三條
+#   ③月線不用掃——「日線其實就是決定的線」
+# ==================================================================
+class TestDailyLadder:
+    def test_日線ladder已填入且含週線三條(self):
+        entry = _cfg()["scan_ladder"]["日"]
+        assert entry["status"] == "resolved"
+        assert entry["value"]["日"] == [20, 35, 60, 120], "日線同週期：20→35→60→120MA"
+        assert entry["value"]["週"] == [5, 20, 35], "跨週期只掃週線5/20/35三條"
+
+    def test_日線ladder不含老師剔除的均線(self):
+        value = _cfg()["scan_ladder"]["日"]["value"]
+        assert 10 not in value["日"], "老師說日線10MA可剔除"
+        assert 240 not in value["日"], "老師說日線不設240MA"
+
+    def test_週線是最上層沒有更上層可掃(self):
+        """老師明確說月線不用掃，所以週線的上層掃描是空的（不是 pending）。"""
+        entry = _cfg()["scan_ladder"]["週"]
+        assert entry["status"] == "resolved"
+        assert entry["value"] == {}, "週線之上沒有要掃的週期（月線不用掃）"
+
+    def test_週線的空ladder不可被當成規則未定(self):
+        """value={} 是「已確認沒有上層」，value=None 才是「規則未定」。
+        兩者混在一起的話，週線會被誤報成還沒問老師。"""
+        verdicts = {"週": _verdict(pressure=[])}
+        out = sd._cross_tf_add_pressure(verdicts, _cfg())
+        assert "週" not in out.get("規則未定週期", []), \
+            "週線已結案（月線不用掃），不該再出現在規則未定清單"
+
+    def test_日線進場會掃到週線的壓制(self):
+        verdicts = {
+            "日": _verdict(pressure=[]),
+            "週": _verdict(pressure=[_hit("週", "MA5"), _hit("週", "MA20")]),
+        }
+        out = sd._cross_tf_add_pressure(verdicts, _cfg())
+        cols = [h["ma_col"] for h in out["依進場週期"]["日"]["pressure"]]
+        assert cols == ["MA5", "MA20"], f"週線5MA/20MA都該算壓制，實際：{cols}"
+
+    def test_日線進場缺週線資料要誠實降級(self):
+        """只有日線、沒有週線時，不可以當成「上層沒有壓制」。"""
+        verdicts = {"日": _verdict(pressure=[])}
+        out = sd._cross_tf_add_pressure(verdicts, _cfg())
+        assert out["依進場週期"]["日"]["unverified_tfs"] == ["週"]
+        assert any("無法驗證" in c for c in out["依進場週期"]["日"]["但書"])
+
+    def test_日線的240MA快照會被ladder擋掉(self):
+        """偵測層掃全部均線（含240MA），ladder 負責擋掉老師排除的那條。"""
+        verdicts = {
+            "日": _verdict(pressure=[_hit("日", "MA240"), _hit("日", "MA60")]),
+            "週": _verdict(pressure=[]),
+        }
+        out = sd._cross_tf_add_pressure(verdicts, _cfg())
+        cols = [h["ma_col"] for h in out["依進場週期"]["日"]["pressure"]]
+        assert cols == ["MA60"], f"MA240 不該通過 ladder，實際：{cols}"

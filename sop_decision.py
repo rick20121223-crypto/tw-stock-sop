@@ -2836,7 +2836,11 @@ def _cross_tf_add_pressure(verdicts: Dict[str, Verdict], cfg: dict) -> dict:
         if not isinstance(entry, dict):
             continue                      # 這個週期沒有 ladder 設定，略過
         ladder = entry.get("value")
-        if entry.get("status") == "pending" or not ladder:
+        # ⚠️ 只有 value is None 才算「規則未定」。value: {} 是另一回事——
+        # 「已確認這個週期之上沒有要掃的週期」（週線就是這樣：老師說月線
+        # 不用掃）。用 `not ladder` 會把這兩種混成一種，讓已經結案的週線
+        # 一直出現在待問老師清單裡。
+        if entry.get("status") == "pending" or ladder is None:
             pending_entry_tfs.append(entry_tf)
             continue
 
@@ -2879,7 +2883,7 @@ def _cross_tf_add_pressure_caveats(pressure: List[dict], unverified: List[str],
             for h in pressure
         )
         out.append(
-            f"⚠️ 上方還有{len(pressure)}條下彎均線壓著（{detail}），"
+            f"上方還有{len(pressure)}條下彎均線壓著（{detail}），"
             "小均線打不贏大均線，依但丁老師規則不加碼"
             "（僅提示，本輪不改變結論）"
         )
