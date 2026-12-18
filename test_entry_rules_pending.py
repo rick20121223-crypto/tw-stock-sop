@@ -241,3 +241,45 @@ class TestPullbackMaList:
             have = set(TIMEFRAME_MA_PERIODS[tf])
             for p in cfg["value"][tf] + cfg["support_zones"][tf]:
                 assert p in have, f"{tf} 缺 MA{p}，規則套不上去"
+
+
+# ==================================================================
+# 2026-12-19：re_strengthen 結案。「再度轉強」不是單看一根紅K，而是三個
+# 層面同時檢驗（均線結構／當日四關價／指標協同），而且幾乎全部可以用
+# repo 既有的零件組合出來——跟 crash_definition 那次同一個結論：
+# 「組合既有偵測，不要新寫一套」。
+# ==================================================================
+class TestReStrengthen:
+    def _cfg(self):
+        return sd.RULES["entry_rules"]["add_position"]["re_strengthen"]
+
+    def test_已結案(self):
+        assert self._cfg()["status"] == "resolved"
+        assert self._cfg()["value"]
+
+    def test_三個層面都記下來(self):
+        layers = self._cfg()["layers"]
+        assert set(layers) == {"ma_structure", "intraday_four_key", "indicators"}
+        for name, layer in layers.items():
+            assert layer["須確認"], f"{name} 要寫明這一層要確認什麼"
+            assert layer["既有零件"], f"{name} 要指出可重用的既有零件"
+
+    def test_均線三態那一層指向既有的前置函式(self):
+        """老師講的「下彎→平緩→翻揚」正是 ma_turned_up_through_flat() 做的事，
+        那支 2026-12-10 就寫好了、至今沒有呼叫端。"""
+        parts = self._cfg()["layers"]["ma_structure"]["既有零件"]
+        assert any("ma_turned_up_through_flat" in p for p in parts)
+        from stock_core import ma_turned_up_through_flat  # noqa: F401  存在性檢查
+
+    def test_今開那一層指向多方版今開轉折(self):
+        parts = self._cfg()["layers"]["intraday_four_key"]["既有零件"]
+        assert any("_detect_open_recovery" in p for p in parts)
+        assert hasattr(sd, "_detect_open_recovery")
+
+    def test_指標那一層記下與MTM用途三的交叉佐證(self):
+        """層面3第一點是 MTM 用途③的**第二次獨立表態**，而且這次明確給出
+        閘門（MACD零軸之上＋均線結構未壞）——正是當初那次回測沒有的條件。"""
+        layer = self._cfg()["layers"]["indicators"]
+        assert "mtm_low_golden_cross" in str(layer), "要指回那條被回測否決的規則"
+        assert sd.RULES["indicators"]["mtm_low_golden_cross"]["enabled"] is False, \
+            "重測有結果之前維持關閉"

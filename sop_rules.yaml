@@ -1689,10 +1689,41 @@ entry_rules:
         "5分": [240, 300]
       status: resolved
 
+    # 2026-12-19結案（使用者提供的老師說明）。「再度轉強」**不是單看一根紅K**，
+    # 必須同時檢驗三個層面，而且要區分是「回檔後的順勢再轉強」還是「跌深後的
+    # 扭轉翻多」。
+    # ⭐ 跟 crash_definition 那次同一個結論：**組合既有偵測，不要新寫一套**
+    #    ——三個層面需要的零件 repo 幾乎全部都有，見各層的「既有零件」。
     re_strengthen:
-      value: null
-      status: pending
-      todo: "問老師：「再度轉強」怎麼認定？收紅K／站回5MA／指標配合（哪個指標、什麼條件）／還是要突破拉回前的高點？"
+      value: "three_layer__ma_structure_plus_four_key_plus_indicator_sync"
+      status: resolved
+      layers:
+        ma_structure:
+          須確認: "均線由下彎→轉平緩→翻揚，且價格**實質站上**該防守均線／平台。原本還在下彎壓制時彈上去通常只是『反彈』不是真轉強。5分：先看20MA與60MA是否站穩，進一步看有無突破並站穩240~300多空區間（只站穩20MA但240~300未站穩＝短線先動、長線區間尚未確認）。週線：先前跌破五週線的話，通常要幾週的區間平行扣抵讓五週均線從下壓轉平再扭上去；同時突破左側原本過不去的前波平台高點／頸線區，賣壓才慢慢解除。"
+          既有零件:
+            - "stock_core.ma_turned_up_through_flat()／ma_slope_state_series()：正是「下彎→平緩→上揚」的三態序列判定。⚠️ 2026-12-10 寫好當前置，**至今仍沒有任何呼叫端**——這題就是它等的那個呼叫端。"
+            - "stock_core.ma_slope()：三態斜率（單點版，不驗序列）"
+            - "sop_decision._step6_left_side_platform()：左側平台／前波壓力區"
+            - "sop_decision._detect_w_bottom()：頸線位"
+            - "entry_rules.ma_projection_bars：老師的扣抵法（「幾週區間平行扣抵」正是這個）"
+        intraday_four_key:
+          須確認: "當日開盤價（四關價）有最高優先權，用來即時確認買盤是否真的表態。兩種形態：①開盤強勢過關鍵位（開在關鍵壓力之上，或強勢突破昨收／昨高並守住不回落）②**故意跌破後收回**——主力常在關鍵頸線或均線殺破洗盤把人嚇跑再進貨拉上去；開盤價跌破又迅速站回開盤價之上並往上攻，代表當天盤勢正式轉偏多。"
+          既有零件:
+            - "sop_decision._detect_open_recovery()：多方版今開轉折（跌破今開後拉回站穩），2026-12-12新增，caveat-only"
+            - "indicators.four_key_prices：昨高／昨低／今開（applicable_timeframes 只有日線）"
+            - "indicators.min5_intraday_open_break：5分的當日開盤破線規則"
+            - "stock_core.calc_intraday_day_open()：60分/5分的當日開盤欄位"
+        indicators:
+          須確認: "先行指標率先勾頭 ＋ 趨勢指標未壞，依快慢層級。①**多頭回檔後的再度轉強（最穩健）**：大趨勢本來就偏多（MACD還在零軸之上、均線結構未壞），回檔整理後只要反應較快的MTM率先翻轉向上，就是典型的回檔後再度轉強＝加碼點。②改版KD(365)在轉弱整理後若真正翻身轉強，結構非常明確；即使盤中洗盤，只要KD結構沒破並重新向上交叉，代表轉強動能延續。③極低檔或細微轉折處可搭CCI輔助；KD與MACD訊號拉扯或鈍化時，觀察BBI（價格走勢）是否維持持續向上。"
+          既有零件:
+            - "⚠️⚠️ ①正是 ma_naming.daily_mtm_unused 結案說明裡的「MTM用途③」，這是**第二次獨立表態**，而且這次明確給出閘門：**MACD零軸之上＋均線結構未壞**。對照 indicators.mtm_low_golden_cross（enabled: false，被2026-12-10回測否決）——那次測的是「60分＋零軸**之下**＋無趨勢閘門」，跟老師講的「回檔＋MACD零軸**之上**＋均線未壞」位置過濾幾乎相反。**被否決的是另一個假設**，應該用老師這次給的條件重測。"
+            - "sop_decision._step_kd365()／_kd365_crossed_up_recently()：改版KD(365)"
+            - "sop_decision._step5_mtm()：⚠️ 目前只有翻空示警，多方那半在 _step5_mtm_low_golden_cross()（關閉中）"
+            - "sop_decision._step4_volume()：BBI 已在這裡"
+            - "indicators.cci：CCI（現行用±100折返，老師說看勾頭即可）"
+      # ⚠️ 三個層面之間的「與／或」關係老師沒明講。這份結案記的是「要看哪三
+      #    層、每層看什麼」，不是「三層都成立才算」還是「其中幾層成立就算」。
+      #    真的實作時要回頭確認權重與組合方式，不要自己假設成 AND。
 
   # ----------------------------------------------------------------
   # 部位比例
