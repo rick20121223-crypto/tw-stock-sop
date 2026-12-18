@@ -196,3 +196,48 @@ class TestImplementedFlag:
         ——兩件事分開才查得出是哪一邊卡住。"""
         assert sd.entry_rule_ready("trial") is True, "參數齊了就該是 True"
         assert sd.entry_rule_ready("add_position") is False, "還缺5項"
+
+
+# ==================================================================
+# 2026-12-19：pullback_ma_list 結案。老師給出「5/20/35/60MA」這份拉回清單
+# 在各週期的對應，並解掉原本那個「拉回清單 vs 核心均線清單對不上」的矛盾
+# ——兩份都用，角色不同：四條是**拉回測試線**，120/240/300 是搭配的
+# **長天期區間／最終防線**。
+# ==================================================================
+class TestPullbackMaList:
+    def _cfg(self):
+        return sd.RULES["entry_rules"]["add_position"]["pullback_ma_list"]
+
+    def test_已結案(self):
+        assert self._cfg()["status"] == "resolved"
+        assert self._cfg()["value"], "結案了就要有 value"
+
+    def test_各週期的拉回清單(self):
+        v = self._cfg()["value"]
+        assert v["日"] == [5, 20, 35, 60], "日線是唯一四條全對應的週期"
+        assert v["週"] == [5, 20, 35], "週線固定只看三條，沒有60MA"
+        assert v["60分"] == [20, 60], "分線不設35MA；雖有5MA但拉回核心不看"
+        assert v["5分"] == [20, 60], "5分不設35MA、拉回也不看5MA"
+
+    def test_老師明確排除的不准混進來(self):
+        v = self._cfg()["value"]
+        assert 35 not in v["60分"] and 35 not in v["5分"], "分線固定不設35MA"
+        assert 5 not in v["60分"] and 5 not in v["5分"], "分線拉回核心不看5MA"
+        assert 60 not in v["週"], "週線固定只看5/20/35三條"
+        assert 10 not in v["日"], "日線10MA可剔除"
+
+    def test_搭配的長天期區間另外記不要混進拉回清單(self):
+        zones = self._cfg()["support_zones"]
+        assert zones["5分"] == [240, 300]
+        assert zones["60分"] == [120, 240]
+        assert zones["日"] == [120]
+        assert zones["週"] == []
+
+    def test_所有需要的均線repo都算得出來(self):
+        """結案時確認過四個週期一條都不缺，不需要補算任何均線。"""
+        from stock_core import TIMEFRAME_MA_PERIODS
+        cfg = self._cfg()
+        for tf in ("週", "日", "60分", "5分"):
+            have = set(TIMEFRAME_MA_PERIODS[tf])
+            for p in cfg["value"][tf] + cfg["support_zones"][tf]:
+                assert p in have, f"{tf} 缺 MA{p}，規則套不上去"
