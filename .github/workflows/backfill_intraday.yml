@@ -45,6 +45,11 @@ jobs:
         run: |
           git config user.name "sop-notify-bot"
           git config user.email "actions@github.com"
+          # 回填一次會新增好幾 MB 的分K封存檔，而 http.postBuffer 的預設值是
+          # 1MB——超過就會改用 chunked transfer，GitHub 端會回 HTTP 400
+          # （2026-12-19 本機推送 5.17MB 時實際踩到：RPC failed; HTTP 400
+          # curl 22）。runner 每次都是全新 clone，所以這裡要自己設一次。
+          git config http.postBuffer 524288000
           # 跟 notify.yml 同款防呆：目錄不存在時 git add 會報錯擋掉整個 commit
           mkdir -p data/intraday_60 data/intraday_5
           git add data/intraday_60/ data/intraday_5/
