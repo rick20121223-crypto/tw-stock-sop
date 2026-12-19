@@ -283,3 +283,44 @@ class TestReStrengthen:
         assert "mtm_low_golden_cross" in str(layer), "要指回那條被回測否決的規則"
         assert sd.RULES["indicators"]["mtm_low_golden_cross"]["enabled"] is False, \
             "重測有結果之前維持關閉"
+
+
+# ==================================================================
+# 2026-12-19：pullback_tolerance 結案。答案形狀跟 crash_definition 那次一樣
+# ——**老師那邊沒有這個參數**。核心原則是把支撐／壓力看作「一個區間」而非
+# 單一條線，只要進入目標均線或平台附近出現轉折反應就算，不一定要真的碰到。
+# ==================================================================
+class TestPullbackTolerance:
+    def _cfg(self):
+        return sd.RULES["entry_rules"]["add_position"]["pullback_tolerance"]
+
+    def test_已結案且明確記為沒有固定門檻(self):
+        cfg = self._cfg()
+        assert cfg["status"] == "resolved"
+        assert cfg["value"] == "no_fixed_threshold__zone_based"
+
+    def test_三種有效型態都記下來(self):
+        patterns = self._cfg()["valid_patterns"]
+        assert len(patterns) == 3
+        for p in patterns:
+            assert p["型態"] and p["既有對應"]
+
+    def test_判定三要件記下來(self):
+        checks = self._cfg()["completion_checks"]
+        assert len(checks) == 3, "防守均線斜率／當日四關價／指標同步轉強"
+
+    def test_未解決的操作化缺口有明寫(self):
+        """老師說沒有固定%，但「逼近但沒碰到」在程式裡還是需要一個數字。
+        這個缺口不可以被當成已解決——不然就會有人默默填一個門檻進去，
+        而且事後分不出那是老師給的還是我們補的。"""
+        gap = self._cfg()["open_implementation_gap"]
+        assert gap, "缺口必須明寫"
+        assert "老師" in gap or "不是老師" in gap, "要標明那個數字不會是老師給的"
+
+    def test_拉回清單是單線而搭配區間才是區間(self):
+        """這正是缺口的來源：對 5分240~300、60分120~240 這種**區間**，
+        區間本身就是容忍度、不用額外門檻；但對日35MA、週5MA 這種**單線**，
+        「逼近但沒碰到」還是需要一個數字。"""
+        pml = sd.RULES["entry_rules"]["add_position"]["pullback_ma_list"]
+        assert pml["value"]["日"] == [5, 20, 35, 60]      # 單線
+        assert pml["support_zones"]["5分"] == [240, 300]   # 區間

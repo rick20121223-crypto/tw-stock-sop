@@ -1648,10 +1648,40 @@ entry_rules:
     # slope_up_lookback_bars 已移除，改用共用的 ma_projection_bars（見該
     # 區塊上方的扣抵推導）。
 
+    # 2026-12-19結案（使用者提供的老師說明）。答案形狀跟 trial.crash_definition
+    # 那次一樣：**老師那邊沒有這個參數**，課程資料沒有設定固定的百分比門檻。
+    # 核心原則是把支撐與壓力看作「**一個區間**」而非單一條線——只要價格進入
+    # 目標均線或平台附近出現轉折反應就算，**不一定要實際碰到那條線**。
     pullback_tolerance:
-      value: null
-      status: pending
-      todo: "問老師：價格離均線多近才算「拉回測試」？用百分比（例如最低價在均線±X%以內）還是要求實際觸及/跌破後收回？"
+      value: "no_fixed_threshold__zone_based"
+      status: resolved
+      valid_patterns:
+        - 型態: "逼近但沒碰到就轉強。5日線「快碰到還是沒碰到」時就可以視為碰到；5分240~300MA這類浮動多空區間，重點是**進入區間內**就可以留意，不是真的要碰到某一條線；個股回測左側平台與頸線區時也曾出現「連碰都沒有碰到就跳上去」。"
+          既有對應: "indicators.left_side_platform（左側平台／頸線區，已有 tolerance_pct）、_step6_left_side_platform()。區間型的（5分240~300、60分120~240）用 pullback_ma_list.support_zones 的上下界就是容忍度本身。"
+        - 型態: "實際觸及並守住。拉回剛好點到均線或左側關鍵收盤價位，出現買盤支撐並往上反彈。"
+          既有對應: "_held_platform_support()、_legs_untested_check()（near_tolerance）、_detect_platform_second_leg()。"
+        - 型態: "故意跌破後再迅速收回（假跌破）。主力很常故意先跌破均線、季線或頸線把散戶洗出場，再進貨往上拉。"
+          既有對應: "**已實作**：_step2_ma() 的「{key_col} 仍上揚但股價暫時跌破，視為主力假跌破/夾起單洗盤，不判轉空」分支，以及 _detect_washout_recovery()（假跌破生死線MA35後迅速站回，已有回測：10日後報酬/勝率優於無條件基準）。"
+      completion_checks:
+        - "該防守均線是否維持**上揚或平緩**（而非下彎壓制）→ stock_core.ma_slope() 三態；要驗「下彎→平緩→上揚」的序列則用 ma_turned_up_through_flat()"
+        - "當日**開盤價（四關價）**是否站穩，或破而收回 → _detect_open_recovery()、indicators.four_key_prices、calc_intraday_day_open()"
+        - "改版KD／MACD／MTM 等指標是否**未破並同步轉強** → _step_kd365()、MACD 既有判讀、_step5_mtm()（⚠️ 多方那半在 mtm_low_golden_cross，關閉中）"
+      # ⚠️⚠️ 未解決的操作化缺口（**不要當成已解決**）：
+      # 老師說沒有固定%，這是他的答案沒錯；但「逼近但沒碰到也算」在程式裡
+      # 終究需要一個數字才寫得出來。分兩種情況：
+      #   區間型（5分240~300、60分120~240、日120）：**不需要額外門檻**，
+      #     pullback_ma_list.support_zones 的上下界本身就是容忍度。
+      #   單線型（日5/20/35/60、週5/20/35、60分20/60、5分20/60）：
+      #     「快碰到還是沒碰到」仍需要一個容忍度數字。
+      # → 那個數字**不會是老師給的**，填下去就是本repo的選擇，必須標明。
+      #   既有前例可以比照（都不是老師的數字）：
+      #     indicators.left_side_platform.tolerance_pct = 0.02
+      #     indicators.*.near_tolerance／undercut_tolerance = 0.98
+      #     indicators.w_bottom.neckline_tolerance_pct = 0.02
+      #   比照 crash_definition 那次的教訓：選擇不設門檻／自己補門檻都要記明
+      #   是誰的決定，而且若訊號太浮濫，正確修法是回去問老師「逼近」怎麼界定，
+      #   不是自己調參數。
+      open_implementation_gap: "單線型的「逼近但沒碰到」仍需一個容忍度數字，那個數字不是老師給的、會是本repo的選擇；區間型則不需要（區間上下界即容忍度）。詳見上方註解。"
       # 參考（非老師數字）：indicators.left_side_platform.tolerance_pct = 0.02、
       # indicators.rejected_rally_at_declining_ma.approach_tolerance = 0.02
       # 是既有「貼近/碰到」的慣例值，但那是給平台價位用的，不是老師對均線
