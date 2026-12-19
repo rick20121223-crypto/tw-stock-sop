@@ -21,7 +21,7 @@ from sop_decision import evaluate_timeframe, combine_timeframes
 # 各週期「指標算得出來」所需的最少K棒數＝那個週期最長的那條均線。低於這個
 # 數字時，該週期的生死線（KEY_MA：週/日 MA35、60分 MA240、5分 MA300）會是
 # NaN，判讀等於少了最重要的那一層依據。
-_REQUIRED_BARS = {tf: max(periods) for tf, periods in TIMEFRAME_MA_PERIODS.items()}
+REQUIRED_BARS = {tf: max(periods) for tf, periods in TIMEFRAME_MA_PERIODS.items()}
 
 
 def _trading_day_col(df: pd.DataFrame) -> pd.Series:
@@ -34,14 +34,14 @@ def _trading_day_col(df: pd.DataFrame) -> pd.Series:
     return df["date"].astype(str).str[:10]
 
 
-def _timeframe_status(timeframe: str, bar_count: int, included: bool,
+def timeframe_status(timeframe: str, bar_count: int, included: bool,
                        state: str = None, reason: str = None) -> dict:
     """單一週期的資料狀態。狀態值：
     充足／不足（有資料但算不出生死線）／缺資料（一根都沒有）／
     失敗（抓取或計算過程丟例外，原因帶在「原因」欄）／
     不適用（這個市場本來就沒有這個週期）。
     `納入判讀`＝這個週期有沒有真的進到 combine_timeframes()。"""
-    need = _REQUIRED_BARS[timeframe]
+    need = REQUIRED_BARS[timeframe]
     if state is None:
         if bar_count <= 0:
             state = "缺資料"
@@ -135,7 +135,7 @@ def evaluate_as_of(frames: dict, as_of_date: str = None, market: str = "TW",
     # 日線/週線即使暖身不足也照樣納入判讀（維持現行行為）：日線是這支函式的
     # 必要輸入，沒有它上面就已經 raise 了。狀態仍然記錄下來，讓呼叫端看得到
     # 「這個結論是在多長的歷史上算出來的」。
-    data_status["日"] = _timeframe_status("日", len(df_day), included=True)
+    data_status["日"] = timeframe_status("日", len(df_day), included=True)
 
     # --- 週線（用日線 resample，不額外呼叫API）---
     # 未收完週K的捨棄規則、INDEX成交量改回NaN的理由，都在 build_weekly()
@@ -143,7 +143,7 @@ def evaluate_as_of(frames: dict, as_of_date: str = None, market: str = "TW",
     df_week = run_all_indicators(build_weekly(df_day), "週")
     verdicts["週"] = evaluate_timeframe(df_week, "週")
     dataframes["週"] = df_week
-    data_status["週"] = _timeframe_status("週", len(df_week), included=True)
+    data_status["週"] = timeframe_status("週", len(df_week), included=True)
 
     # --- 60分 / 5分 ---
     for tf in ("60分", "5分"):
@@ -151,22 +151,22 @@ def evaluate_as_of(frames: dict, as_of_date: str = None, market: str = "TW",
             data_status[tf] = status_overrides[tf]
             continue
         if tf not in frames:
-            data_status[tf] = _timeframe_status(tf, 0, included=False)
+            data_status[tf] = timeframe_status(tf, 0, included=False)
             continue
         bars = frames[tf]
         if as_of:
             bars = bars[_trading_day_col(bars) <= as_of].reset_index(drop=True)
-        if len(bars) < _REQUIRED_BARS[tf]:
+        if len(bars) < REQUIRED_BARS[tf]:
             # as_of 模式（回測）下根數不足就不納入判讀；線上模式維持原行為
             # 照樣納入，只是狀態記成「不足」。理由見 full_check docstring ②。
             if as_of:
-                data_status[tf] = _timeframe_status(
+                data_status[tf] = timeframe_status(
                     tf, len(bars), included=False,
                     reason=f"封存檔在 {data_date} 當天及以前只有這些K棒")
                 continue
         verdicts[tf] = evaluate_timeframe(bars, tf)
         dataframes[tf] = bars
-        data_status[tf] = _timeframe_status(tf, len(bars), included=True)
+        data_status[tf] = timeframe_status(tf, len(bars), included=True)
 
     result = combine_timeframes(verdicts)
     latest_close = df_day.iloc[-1]["close"]
@@ -186,18 +186,37 @@ def evaluate_as_of(frames: dict, as_of_date: str = None, market: str = "TW",
 
 
 def load_frames(stock_id: str, market: str, api_token: str, fugle_api_key: str,
-                 start_date: str = "2024-01-01", as_of_date: str = None) -> tuple:
+                 start_date: str = "2024-01-01", as_of_date: str = None,
+                 adjusted: bool = False) -> tuple:
     """抓資料＋算指標，回傳 (frames, status_overrides)。只做 I/O 與指標，
     不做任何判讀——判讀一律走 evaluate_as_of()。
 
     回測要「每檔抓一次、切很多次」時就是直接呼叫這個函式拿 frames，然後自己
     對每個 as_of 呼叫 evaluate_as_of()。
+
+    adjusted：日線改用**還原權息**價（backtest.data_fetch.fetch_adjusted_daily）。
+    預設 False＝未還原（券商App口徑），線上通知與頁面都走這條、行為不變。
+    回測才開 True：除權息會在價格序列留下向下缺口，均線/MACD/KD 的窗口只要
+    跨過除息日就會失真，用未還原價回測等於在量一個被缺口污染的訊號。
+    ⚠️ 成交與損益**不可以**用還原價——那不是當時真的能成交的價格。呼叫端要
+    另外準備一份未還原價給 price_lookup 用（見 run_paper_backtest.py）。
+    回傳的日線會多一個 adj_factor 欄位（這一列被乘了多少），呼叫端要把還原價
+    換算回實際尺度時用得到。
     """
     frames = {}
     status_overrides = {}
 
     end_date = str(as_of_date)[:10] if as_of_date else str(date.today())
-    df_day = get_stock_data(stock_id, market, start_date, end_date, api_token)
+    if adjusted:
+        # 延遲 import：backtest/ 是回測專用模組，線上路徑（adjusted=False）
+        # 不該為了它多載一個套件。那個套件本身只借用 stock_core 的抓取與指標
+        # 函式，不會反過來匯入判讀邏輯（見 backtest/__init__.py），所以這個
+        # 方向的相依是乾淨的。
+        from backtest.data_fetch import fetch_adjusted_daily
+
+        df_day = fetch_adjusted_daily(stock_id, market, start_date, end_date, api_token)
+    else:
+        df_day = get_stock_data(stock_id, market, start_date, end_date, api_token)
     if as_of_date and not df_day.empty:
         # FinMind 的 end_date 是伺服器端行為，本地再切一次才是我們自己保證
         # 的不變量（也擋掉呼叫端給了更寬區間、或日後換資料源的情形）。
@@ -226,7 +245,7 @@ def load_frames(stock_id: str, market: str, api_token: str, fugle_api_key: str,
     #     短線頁面(pages/1_短線進場.py)不釘、要的就是即時盤中資料。
     if market != "TW":
         for tf in ("60分", "5分"):
-            status_overrides[tf] = _timeframe_status(
+            status_overrides[tf] = timeframe_status(
                 tf, 0, included=False, state="不適用",
                 reason=f"market={market}，60分/5分只支援台股個股/ETF")
     elif as_of_date:
@@ -235,7 +254,7 @@ def load_frames(stock_id: str, market: str, api_token: str, fugle_api_key: str,
             if not bars.empty:
                 frames[tf] = run_all_indicators(bars, tf)
             else:
-                status_overrides[tf] = _timeframe_status(
+                status_overrides[tf] = timeframe_status(
                     tf, 0, included=False,
                     reason=f"封存檔在 {data_date} 當天及以前只有這些K棒")
     elif fugle_api_key:
@@ -247,15 +266,15 @@ def load_frames(stock_id: str, market: str, api_token: str, fugle_api_key: str,
             try:
                 df_i = get_intraday_data(stock_id, fugle_key, fugle_api_key, to_date=data_date)
                 if df_i.empty:
-                    status_overrides[tf] = _timeframe_status(tf, 0, included=False)
+                    status_overrides[tf] = timeframe_status(tf, 0, included=False)
                     continue
                 frames[tf] = run_all_indicators(df_i, tf)
             except Exception as exc:  # noqa: BLE001
-                status_overrides[tf] = _timeframe_status(
+                status_overrides[tf] = timeframe_status(
                     tf, 0, included=False, state="失敗", reason=str(exc))
     else:
         for tf in ("60分", "5分"):
-            status_overrides[tf] = _timeframe_status(
+            status_overrides[tf] = timeframe_status(
                 tf, 0, included=False, reason="未提供 Fugle API Key")
 
     return frames, status_overrides

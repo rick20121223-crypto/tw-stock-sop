@@ -23,11 +23,22 @@
     --slippage        滑價 pct（見 trading_costs.yaml 的 slippage 註解：
                       盤後定價模式下 0 是正確值，其他值是壓力情境）
 
+價格口徑（兩種價格各司其職，這是刻意的）：
+    訊號　　用**還原權息**價。除權息會在價格序列留下向下缺口，均線/MACD/KD
+            的窗口只要跨過除息日就會失真，用未還原價回測等於在量一個被缺口
+            污染的訊號。
+    成交損益用**未還原**（實際）價。那才是當時真的能成交的價格，手續費與
+            證交稅也是照實際價收的。
+    停損價　從還原價算出來（均線在還原序列上）之後，除以 as_of 當天的
+            adj_factor 換算回實際尺度——position_sizing 是用「進場價到停損價
+            的距離」反推股數，兩個價格必須在同一個尺度上。
+  ⚠️ 線上通知與 Dashboard **維持未還原**（2026-12-19 使用者決定），所以回測
+     訊號與線上訊號對配息股會不一樣。差異幅度用 --measure-price-basis-diff
+     量出來，寫在報告的限制欄位，不要用猜的。
+
 已知限制（會寫進報告，不要事後才發現）：
-  - 訊號與成交都用**未還原**價（券商App口徑）。還原權息接線是下一步
-    （backtest/data_fetch.fetch_adjusted_daily 已經備好）。
-  - 不處理除權息：回測期間有配息的個股，價格序列會有向下缺口，指標與
-    損益都沒有還原。
+  - 減資不在還原範圍內：TaiwanStockDividendResult 只涵蓋除權除息。還原後仍
+    存在的單日跳空由 backtest.data_fetch.detect_price_gaps() 抓出來列限制。
   - 賣出減碼＝全部出場、不模擬當沖（見 paper_engine 模組 docstring）。
   - 現金當天回補：盤後定價成交當天就把賣出價款算回現金，沒有模擬 T+2
     交割。對「同一天賣掉A再買B」的情形會比實際寬鬆。
@@ -85,11 +96,17 @@ def _parse_args():
     p.add_argument("--slippage", default="0",
                     help="滑價pct，逗號分隔可跑多組，例如 0,0.001,0.003")
     p.add_argument("--initial-capital", type=float, default=1_000_000.0)
+    p.add_argument("--signal-price", choices=("adjusted", "raw"), default="adjusted",
+                    help="訊號用還原權息價(預設)還是未還原價；成交與損益一律用未還原價")
+    p.add_argument("--measure-price-basis-diff", action="store_true",
+                    help="同一組as_of兩種價格口徑各判讀一次，量出分類不同的比例"
+                          "（寫進報告限制欄位；會讓執行時間大約加倍）")
     p.add_argument("--token", default=None, help="FinMind token（預設讀 FINMIND_TOKEN）")
     return p.parse_args()
 
 
-def _load_all_frames(watchlist, api_token, fetch_start, end_date, use_intraday):
+def _load_all_frames(watchlist, api_token, fetch_start, end_date, use_intraday,
+                      adjusted: bool):
     """每檔抓一次、算一次指標。之後所有 as_of 都只是對這份資料切片
     （見 multi_timeframe_check.evaluate_as_of 的 docstring）。"""
     loaded, errors = {}, {}
@@ -99,7 +116,8 @@ def _load_all_frames(watchlist, api_token, fetch_start, end_date, use_intraday):
             # as_of_date 帶回測迄日：載入端就不會抓到回測範圍之外的資料，
             # 而且 full_mtf 會走封存檔路徑（不打 Fugle）。
             frames, overrides = load_frames(code, market, api_token, "",
-                                             fetch_start, as_of_date=end_date)
+                                             fetch_start, as_of_date=end_date,
+                                             adjusted=adjusted)
             if not use_intraday:
                 # long_only 模式刻意不看分K。不是靜默丟掉——照樣在資料狀態
                 # 裡標示原因，否則報告會看起來像「分K剛好都沒資料」。
@@ -122,6 +140,23 @@ def _load_all_frames(watchlist, api_token, fetch_start, end_date, use_intraday):
     return loaded, errors
 
 
+def _load_raw_daily(codes, api_token, fetch_start, end_date) -> dict:
+    """成交與損益要用的**未還原**日線。
+
+    不是多打一次 API：fetch_adjusted_daily() 內部就是先呼叫 fetch_raw_daily()
+    再套除權息比例，而 fetch_raw_daily() 會把結果落地成 backtest/cache/ 的
+    CSV，所以這裡是快取命中。
+    """
+    from backtest.data_fetch import fetch_raw_daily
+
+    out = {}
+    for code in codes:
+        df = fetch_raw_daily(code, "TW", fetch_start, end_date, api_token)
+        if not df.empty:
+            out[code] = df
+    return out
+
+
 def _trading_dates(loaded, start, end):
     """所有個股日線交易日的聯集（排序）。用聯集不是交集：某檔停牌/剛上市
     不該讓整個回測少掉那一天。"""
@@ -133,14 +168,13 @@ def _trading_dates(loaded, start, end):
     return days
 
 
-def _price_lookup_from(loaded):
+def _price_lookup_from(raw_daily):
     """(code, date) -> {open, close, prev_close}，一律用未還原（實際）價。
     順便把 20 日均成交值算好——那是 trading_rules.yaml 的 priority.sort_key
     指定的排序依據（同日訊號數超過現金/空位時誰優先），直接用日線的
     close x volume 滾動平均，不要拿收盤價之類的代理值湊。"""
     tables = {}
-    for code, info in loaded.items():
-        df = info["frames"]["日"]
+    for code, df in raw_daily.items():
         t = pd.DataFrame({
             "day": df["date"].astype(str).str[:10],
             "open": df["open"].astype(float),
@@ -162,21 +196,69 @@ def _price_lookup_from(loaded):
     return lookup, tables
 
 
+def _adj_factor(df_day_slice) -> float:
+    """as_of 當天這一列的 adj_factor。還原價除以它就換回實際尺度。
+
+    為什麼夠用（不必逐 as_of 重新還原）：fetch_adjusted_daily 給的
+    adj_factor(t) = 「t 之後所有除權息比例的連乘」。把整段抓到迄日的還原序列
+    切到 as_of，每一列相對「只套用 as_of 以前事件」的正確還原值，剛好都差同
+    一個常數 = adj_factor(as_of)。而判讀結論對「整條序列乘上一個常數」是不變
+    的（test_price_basis.py 實測 60 組驗證過），所以訊號可以直接用切片，只有
+    要拿出「價位本身」時（停損價）才需要除掉那個常數。
+    未還原資料（market!="TW" 或沒有除權息）沒有這個欄位，回 1.0。
+    """
+    if "adj_factor" not in df_day_slice.columns:
+        return 1.0
+    value = df_day_slice.iloc[-1]["adj_factor"]
+    return float(value) if pd.notna(value) and value else 1.0
+
+
 def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage_pct: float,
-        initial_capital: float) -> dict:
+        initial_capital: float, signal_price: str = "adjusted",
+        measure_basis_diff: bool = False) -> dict:
     watchlist = [(n, c, m) for n, c, m in unique_watchlist(STOCK_NAME_MAP) if m == "TW"]
     fetch_start = None
     if start:
         fetch_start = (date.fromisoformat(start) - timedelta(days=WARMUP_CALENDAR_DAYS)).isoformat()
     fetch_start = fetch_start or "2023-01-01"
 
+    use_adjusted = signal_price == "adjusted"
     loaded, errors = _load_all_frames(watchlist, api_token, fetch_start, end,
-                                       use_intraday=(mode == "full_mtf"))
+                                       use_intraday=(mode == "full_mtf"),
+                                       adjusted=use_adjusted)
     if not loaded:
         raise RuntimeError(f"沒有任何一檔載入成功：{errors}")
 
+    # 成交與損益的價格來源：未還原（實際）價，跟訊號用的序列分開（見模組
+    # docstring 的「價格口徑」）。
+    raw_daily = _load_raw_daily(list(loaded), api_token, fetch_start, end)
     dates = _trading_dates(loaded, start, end)
-    price_lookup, price_tables = _price_lookup_from(loaded)
+    price_lookup, price_tables = _price_lookup_from(raw_daily)
+
+    # 口徑差異量測：同一組 as_of 再用另一種價格口徑判讀一次，數出分類不同的
+    # 比例。線上維持未還原、回測用還原，這個數字就是「回測結論能不能外推到
+    # 線上」的誠實度指標，寫進報告限制欄位（不是拿來改線上的）。
+    other_loaded = {}
+    if measure_basis_diff:
+        other_loaded, _ = _load_all_frames(watchlist, api_token, fetch_start, end,
+                                            use_intraday=(mode == "full_mtf"),
+                                            adjusted=not use_adjusted)
+    basis_same = basis_diff = 0
+
+    # 還原之後仍然存在的單日跳空：TaiwanStockDividendResult 只涵蓋除權除息，
+    # 減資造成的斷層還原不掉，會在指標上變成一個假的暴漲/暴跌。抓出來列進
+    # 報告限制，不自動排除那些日期——排除要先知道那到底是不是減資，而我們
+    # 手上沒有減資資料（見 backtest/data_fetch.py 開頭的限制說明）。
+    price_gaps = []
+    if use_adjusted:
+        from backtest.data_fetch import detect_price_gaps
+
+        for code, info in loaded.items():
+            flagged = detect_price_gaps(info["frames"]["日"])
+            for _, row in flagged.iterrows():
+                day = str(row["date"])[:10]
+                if (not start or day >= start) and (not end or day <= end):
+                    price_gaps.append((code, day, float(row["pct_change"])))
 
     account = Account(account_id=f"bt_{mode}", label=f"回測({mode})",
                        initial_capital=initial_capital)
@@ -207,11 +289,38 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
                 continue  # 這檔當天沒交易（停牌/還沒上市），不是新的判讀
             if result["資料不足但書"]:
                 data_gaps += 1
+
+            actual = price_lookup(code, as_of)
+            if actual is None:
+                continue  # 沒有實際價就沒辦法下單（第一根K棒沒有前收）
+
+            day_slice = result["原始資料"]["日"]
+            factor = _adj_factor(day_slice)
+            stop_on_signal_scale = pe.stop_loss_price(day_slice, stop_scenario)
+
+            signal = classify_final(result["最終建議"])
+            if measure_basis_diff and code in other_loaded:
+                other = other_loaded[code]
+                try:
+                    other_result = evaluate_as_of(other["frames"], as_of, "TW",
+                                                   other["overrides"])
+                except ValueError:
+                    other_result = None
+                if other_result is not None:
+                    if classify_final(other_result["最終建議"]) == signal:
+                        basis_same += 1
+                    else:
+                        basis_diff += 1
+
             signals.append(pe.SignalRow(
                 code=code, name=info["name"],
-                signal=classify_final(result["最終建議"]),
-                close=float(result["收盤"]),
-                stop_loss=pe.stop_loss_price(result["原始資料"]["日"], stop_scenario),
+                signal=signal,
+                # 收盤價用實際價，不是還原價——下單金額與損益都照實際價算
+                close=float(actual["close"]),
+                # 停損價在還原序列上算出來之後換回實際尺度，才跟進場價同一個
+                # 單位（position_sizing 用兩者的距離反推股數）
+                stop_loss=(stop_on_signal_scale / factor
+                            if stop_on_signal_scale is not None else None),
                 avg_trade_value_20d=_avg_trade_value(price_tables, code, as_of),
                 entry_reason_detail=result["最終建議"],
             ))
@@ -243,7 +352,9 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
         "dates": dates, "fills": all_fills, "closed": closed, "stats": stats,
         "gate": gate, "equity_curve": equity_curve, "final_equity": final_equity,
         "skipped": skipped_counts, "errors": errors, "data_gaps": data_gaps,
-        "codes": len(loaded),
+        "codes": len(loaded), "signal_price": signal_price,
+        "basis_same": basis_same, "basis_diff": basis_diff,
+        "price_gaps": price_gaps,
     }
 
 
@@ -262,7 +373,9 @@ def _avg_trade_value(price_tables, code, as_of):
 def _print_summary(r: dict) -> None:
     s, g = r["stats"], r["gate"]
     print("=" * 72)
-    print(f"模式 {r['mode']}　停損 {r['stop_scenario']}　滑價 {r['slippage_pct']:.3%}")
+    print(f"模式 {r['mode']}　停損 {r['stop_scenario']}　滑價 {r['slippage_pct']:.3%}"
+          f"　訊號價格 {'還原權息' if r['signal_price'] == 'adjusted' else '未還原'}"
+          "（成交損益一律未還原）")
     if r["dates"]:
         print(f"標的 {r['codes']} 檔　交易日 {len(r['dates'])} 天"
               f"（{r['dates'][0]} ~ {r['dates'][-1]}）")
@@ -282,16 +395,29 @@ def _print_summary(r: dict) -> None:
     if r["skipped"]:
         print("-" * 72)
         print("候選被刷掉的原因：", dict(sorted(r["skipped"].items(), key=lambda kv: -kv[1])))
+    checked = r["basis_same"] + r["basis_diff"]
+    if checked:
+        print("-" * 72)
+        print(f"價格口徑差異：{r['basis_diff']}/{checked} 組 (檔x日) 的分類不同"
+              f"（{r['basis_diff'] / checked:.2%}）——線上用未還原、回測用還原，"
+              "這就是回測結論能外推到線上多少的指標")
     if r["data_gaps"]:
         print(f"⚠️ 有 {r['data_gaps']} 個 (檔x日) 的判讀帶著資料不足但書"
               "（分K歷史不夠，該週期沒納入判讀）")
+    if r["price_gaps"]:
+        print(f"⚠️ 還原後仍有 {len(r['price_gaps'])} 處單日跳空(>=20%)，可能是減資"
+              "等本系統還原不掉的事件，那幾天的指標不可信：")
+        for code, day, pct in r["price_gaps"][:10]:
+            print(f"     {code} {day} {pct:+.1%}")
+        if len(r["price_gaps"]) > 10:
+            print(f"     ...還有 {len(r['price_gaps']) - 10} 處")
     if r["errors"]:
         print(f"⚠️ 載入失敗 {len(r['errors'])} 檔：{r['errors']}")
 
 
 def _write_outputs(r: dict) -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    tag = f"{r['mode']}_{r['stop_scenario']}_slip{r['slippage_pct']}"
+    tag = f"{r['mode']}_{r['stop_scenario']}_slip{r['slippage_pct']}_{r['signal_price']}"
     if r["fills"]:
         pd.DataFrame([vars(f) for f in r["fills"]]).to_csv(
             OUTPUT_DIR / f"fills_{tag}.csv", index=False, encoding="utf-8")
@@ -318,7 +444,9 @@ if __name__ == "__main__":
     for stop in stop_scenarios:
         for slip in slippages:
             result = run(args.mode, token, args.start, args.end,
-                          stop if stop else None, slip, args.initial_capital)
+                          stop if stop else None, slip, args.initial_capital,
+                          signal_price=args.signal_price,
+                          measure_basis_diff=args.measure_price_basis_diff)
             result["stop_scenario"] = stop or "default"
             _print_summary(result)
             _write_outputs(result)

@@ -10,8 +10,13 @@ import run_paper_backtest as rpb
 
 
 def _frames(code_rows):
+    """_trading_dates() 吃的是 load_frames 的產出結構。"""
     return {code: {"name": code, "frames": {"日": df}, "overrides": {}}
             for code, df in code_rows.items()}
+
+
+# _price_lookup_from() 改吃「未還原日線」的 {code: DataFrame}——成交與損益的
+# 價格來源跟訊號用的還原序列是分開的兩份資料（見 test_price_basis.py）。
 
 
 def _daily(days, closes, volumes, opens=None):
@@ -44,9 +49,8 @@ def test_trading_dates_respects_the_range():
 def test_price_lookup_returns_none_on_the_first_bar():
     """第一根K棒沒有前一天收盤價，就沒辦法判斷漲跌停鎖死——回 None 讓
     fill_rules 當作「還不知道能不能成交」，不要拿 NaN 去比大小。"""
-    loaded = _frames({"1111": _daily(
-        ["2026-12-16", "2026-12-17"], [10.0, 11.0], [100.0, 100.0])})
-    lookup, _ = rpb._price_lookup_from(loaded)
+    raw_daily = {"1111": _daily(["2026-12-16", "2026-12-17"], [10.0, 11.0], [100.0, 100.0])}
+    lookup, _ = rpb._price_lookup_from(raw_daily)
 
     assert lookup("1111", "2026-12-16") is None
     assert lookup("1111", "2026-12-17") == {"open": 11.0, "close": 11.0, "prev_close": 10.0}
@@ -58,11 +62,11 @@ def test_avg_trade_value_is_price_times_volume_not_a_proxy():
     第一版我拿收盤價當代理值，那會讓那條設定名存實亡——高價低量股會排到
     低價高量股前面。"""
     days = ["2026-12-%02d" % d for d in (14, 15, 16)]
-    loaded = _frames({
+    raw_daily = {
         "high_price_low_volume": _daily(days, [1000.0] * 3, [10.0] * 3),
         "low_price_high_volume": _daily(days, [10.0] * 3, [100_000.0] * 3),
-    })
-    _, tables = rpb._price_lookup_from(loaded)
+    }
+    _, tables = rpb._price_lookup_from(raw_daily)
 
     expensive = rpb._avg_trade_value(tables, "high_price_low_volume", days[-1])
     liquid = rpb._avg_trade_value(tables, "low_price_high_volume", days[-1])
@@ -76,8 +80,7 @@ def test_avg_trade_value_uses_a_rolling_window():
     拿最後一天的量當代表）。"""
     days = ["2026-12-%02d" % d for d in range(10, 20)]
     volumes = [100.0] * 9 + [1_000_000.0]
-    loaded = _frames({"1111": _daily(days, [10.0] * 10, volumes)})
-    _, tables = rpb._price_lookup_from(loaded)
+    _, tables = rpb._price_lookup_from({"1111": _daily(days, [10.0] * 10, volumes)})
 
     before = rpb._avg_trade_value(tables, "1111", days[-2])
     spike_day = rpb._avg_trade_value(tables, "1111", days[-1])
