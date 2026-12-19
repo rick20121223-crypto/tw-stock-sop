@@ -1,0 +1,308 @@
+"""paper_engine：訊號 → 委託 → 成交這條線。
+
+這支測試的重點不是「數字算對了沒」（那是 position_sizing / fill_rules /
+performance 各自的測試在管），是**這條線真的接上了既有模組、而且只有一條**。
+回測跟之後的每日紙上交易共用這個模組，各寫一套的話回測驗證的規則會跟實際
+執行的規則分岔。
+
+不打任何 API、不碰任何帳本檔案。
+"""
+from datetime import date
+
+import pandas as pd
+import pytest
+
+import paper_engine as pe
+from ledger_store import Account
+from performance import Position
+
+
+def _account(**kwargs):
+    defaults = dict(account_id="bt", label="回測", initial_capital=1_000_000.0,
+                     max_position_pct=0.10, max_holdings_count=8, max_loss_pct=0.01)
+    defaults.update(kwargs)
+    return Account(**defaults)
+
+
+def _signal(code="2330", signal="買進", close=100.0, stop_loss=90.0, turnover=1e9):
+    return pe.SignalRow(code=code, name=f"股{code}", signal=signal, close=close,
+                         stop_loss=stop_loss, avg_trade_value_20d=turnover)
+
+
+def _lookup(prices):
+    def _f(code, d):
+        return prices.get((code, d))
+    return _f
+
+
+# ------------------------------------------------------------------
+# 停損價：查 sop_rules.yaml 的表，不是程式裡寫死
+# ------------------------------------------------------------------
+def _df_with_mas(**values):
+    row = {"date": ["2026-12-18"], "close": [100.0]}
+    row.update({k: [v] for k, v in values.items()})
+    return pd.DataFrame(row)
+
+
+def test_stop_loss_uses_the_default_ma_from_sop_rules():
+    cfg = pe._STOP_LOSS_MA["日"]
+    df = _df_with_mas(MA5=98.0, MA35=92.0, MA120=85.0)
+    expected = {"MA5": 98.0, "MA35": 92.0, "MA120": 85.0}[cfg["default"]]
+    assert pe.stop_loss_price(df) == expected
+
+
+def test_stop_loss_scenarios_pick_different_lines():
+    """三條情境要真的指到不同的線——這是整個敏感度對照的前提。"""
+    df = _df_with_mas(MA5=98.0, MA35=92.0, MA120=85.0)
+    got = {s: pe.stop_loss_price(df, scenario=s) for s in pe._STOP_LOSS_MA["日"]["scenarios"]}
+    assert len(set(got.values())) == len(got), f"情境指到同一條線了：{got}"
+
+
+def test_unknown_stop_loss_scenario_raises():
+    """跟 fill_rules 對未知成交模式同一個態度：不靜默套 default。"""
+    with pytest.raises(ValueError, match="停損情境"):
+        pe.stop_loss_price(_df_with_mas(MA35=92.0), scenario="MA20")
+
+
+def test_stop_loss_is_none_when_ma_not_warmed_up():
+    """均線還是 NaN 時回 None，讓 calc_position_size 去拒絕核准——不要在
+    這裡補一個猜的數字。"""
+    df = _df_with_mas(MA5=float("nan"), MA35=float("nan"), MA120=float("nan"))
+    assert pe.stop_loss_price(df) is None
+
+
+# ------------------------------------------------------------------
+# plan_orders
+# ------------------------------------------------------------------
+def test_buy_signal_becomes_an_order_sized_by_position_sizing():
+    plan = pe.plan_orders(date(2026, 12, 18), _account(), equity=1_000_000.0,
+                           cash=1_000_000.0, positions=[], signals=[_signal()])
+    assert len(plan.orders) == 1
+    order = plan.orders[0]
+    assert order.side == "買"
+    assert order.planned_stop_loss == 90.0
+    # 單筆最大虧損1% = 10000元，風險10元/股 -> 1000股（這裡是確認「真的走了
+    # position_sizing 的風險反推」，不是另外算一套）
+    assert order.requested_shares == 1000
+    assert order.priority_rank == 1
+
+
+def test_no_stop_loss_means_no_order_and_a_recorded_reason():
+    """沒有有效停損價就不該有委託單——而且要留下原因，不是靜默消失。"""
+    plan = pe.plan_orders(date(2026, 12, 18), _account(), equity=1_000_000.0,
+                           cash=1_000_000.0, positions=[],
+                           signals=[_signal(stop_loss=None)])
+    assert plan.orders == []
+    assert len(plan.skipped) == 1
+    assert plan.skipped[0]["binding_constraint"] == "invalid_stop_loss"
+
+
+def test_watch_signal_produces_nothing():
+    plan = pe.plan_orders(date(2026, 12, 18), _account(), equity=1_000_000.0,
+                           cash=1_000_000.0, positions=[],
+                           signals=[_signal(signal="觀望")])
+    assert plan.orders == [] and plan.skipped == []
+
+
+def test_sell_signal_exits_the_whole_position():
+    """見模組 docstring 簡化①：yaml 裡沒有減碼比例規則，全出是唯一不用編
+    數字的選擇。"""
+    positions = [Position(account_id="bt", code="2330", shares=3000, avg_cost=95.0)]
+    plan = pe.plan_orders(date(2026, 12, 18), _account(), equity=1_000_000.0,
+                           cash=0.0, positions=positions,
+                           signals=[_signal(signal="賣出減碼")])
+    assert len(plan.orders) == 1
+    assert plan.orders[0].side == "賣"
+    assert plan.orders[0].requested_shares == 3000
+
+
+def test_sell_signal_without_holding_produces_nothing():
+    """沒持股就沒東西可賣，不該生出一張放空單。"""
+    plan = pe.plan_orders(date(2026, 12, 18), _account(), equity=1_000_000.0,
+                           cash=0.0, positions=[], signals=[_signal(signal="賣出減碼")])
+    assert plan.orders == []
+
+
+def test_cash_is_consumed_across_same_day_candidates():
+    """同一天多筆買訊時，現金要邊配邊扣。每筆都用同一個餘額試算的話，加起來
+    會超買——這是「同日多訊號」最容易寫錯的地方。"""
+    signals = [_signal(code=str(2330 + i), turnover=1e9 - i) for i in range(5)]
+    plan = pe.plan_orders(date(2026, 12, 18), _account(max_loss_pct=1.0),
+                           equity=1_000_000.0, cash=250_000.0,
+                           positions=[], signals=signals)
+    spent = sum(o.requested_shares * 100.0 for o in plan.orders)
+    assert spent <= 250_000.0, f"超買了：花掉 {spent}，現金只有 250000"
+    assert plan.orders, "不該一張都配不出來"
+
+
+def test_holdings_count_cap_is_consumed_across_same_day_candidates():
+    signals = [_signal(code=str(2330 + i), turnover=1e9 - i) for i in range(5)]
+    plan = pe.plan_orders(date(2026, 12, 18), _account(max_holdings_count=2),
+                           equity=1_000_000.0, cash=1_000_000.0,
+                           positions=[], signals=signals)
+    assert len(plan.orders) == 2
+
+
+def test_add_on_signal_is_not_blocked_by_the_holdings_cap():
+    """加碼是往既有部位加，不會多占一個空位——持股檔數已滿時仍應放行。"""
+    positions = [Position(account_id="bt", code=str(2330 + i), shares=1000, avg_cost=90.0)
+                 for i in range(2)]
+    plan = pe.plan_orders(date(2026, 12, 18), _account(max_holdings_count=2),
+                           equity=1_000_000.0, cash=1_000_000.0, positions=positions,
+                           signals=[_signal(code="2330", signal="加碼")])
+    assert len(plan.orders) == 1, "檔數已滿但這是加碼，不該被擋"
+
+
+def test_priority_order_follows_trading_rules_yaml():
+    """排序依據來自 trading_rules.yaml 的 priority，不是程式裡寫死。"""
+    signals = [_signal(code="1111", turnover=1e8), _signal(code="2222", turnover=9e9)]
+    plan = pe.plan_orders(date(2026, 12, 18), _account(max_holdings_count=1),
+                           equity=1_000_000.0, cash=1_000_000.0,
+                           positions=[], signals=signals)
+    assert [o.code for o in plan.orders] == ["2222"], "成交量大的應該排前面"
+
+
+def test_lot_mode_defaults_to_paper_trading_yaml():
+    """整張/零股處理也走設定檔，不在引擎裡寫死（position_sizing 的 docstring
+    就要求呼叫端從 paper_trading.yaml 讀出來傳進去）。
+
+    參數刻意調成「風險反推」是綁定限制、而且結果不是1000的倍數：單檔上限
+    放寬到50%（=5000股）讓它不成為綁定限制，風險限制 10000元 / 7元每股
+    = 1428股，才測得出零股處理。
+    """
+    from performance import PAPER_TRADING
+    assert PAPER_TRADING["lot_handling"]["mode"] in ("odd_lot", "skip")
+
+    plan = pe.plan_orders(date(2026, 12, 18), _account(max_position_pct=0.5),
+                           equity=1_000_000.0, cash=1_000_000.0, positions=[],
+                           signals=[_signal(close=100.0, stop_loss=93.0)])
+    shares = plan.orders[0].requested_shares
+    if PAPER_TRADING["lot_handling"]["mode"] == "odd_lot":
+        assert shares == 1428, f"odd_lot 應該保留零股股數，實際 {shares}"
+    else:
+        assert shares == 1000, f"skip 應該捨去到整張，實際 {shares}"
+
+
+# ------------------------------------------------------------------
+# execute_orders
+# ------------------------------------------------------------------
+def test_filled_order_becomes_a_fill_with_fee_and_tax():
+    d0 = date(2026, 12, 18)
+    plan = pe.plan_orders(d0, _account(), equity=1_000_000.0, cash=1_000_000.0,
+                           positions=[], signals=[_signal()])
+    prices = {("2330", d0): {"open": 99.0, "close": 100.0, "prev_close": 98.0}}
+
+    fills = pe.execute_orders(plan.orders, [d0], _lookup(prices))
+
+    assert len(fills) == 1
+    fill = fills[0]
+    assert fill.side == "買"
+    assert fill.price == 100.0, "盤後定價應該用訊號當天收盤價"
+    assert fill.fee > 0, "手續費沒算進去"
+    assert fill.tax == 0.0, "買進不收證交稅"
+    assert fill.planned_stop_loss == 90.0, "停損價要帶進 Fill 才算得出 R 倍數"
+    assert plan.orders[0].status == "filled"
+
+
+def test_sell_fill_charges_securities_tax():
+    d0 = date(2026, 12, 18)
+    positions = [Position(account_id="bt", code="2330", shares=1000, avg_cost=95.0)]
+    plan = pe.plan_orders(d0, _account(), equity=1_000_000.0, cash=0.0,
+                           positions=positions, signals=[_signal(signal="賣出減碼")])
+    prices = {("2330", d0): {"open": 99.0, "close": 100.0, "prev_close": 98.0}}
+
+    fills = pe.execute_orders(plan.orders, [d0], _lookup(prices))
+    assert fills[0].tax > 0, "賣出要收證交稅"
+    assert fills[0].exit_reason == "賣出減碼"
+
+
+def test_etf_gets_the_etf_tax_rate():
+    """00開頭視為ETF，稅率0.1%不是0.3%。"""
+    d0 = date(2026, 12, 18)
+    positions = [Position(account_id="bt", code="0050", shares=1000, avg_cost=95.0)]
+    plan = pe.plan_orders(d0, _account(), equity=1_000_000.0, cash=0.0,
+                           positions=positions,
+                           signals=[_signal(code="0050", signal="賣出減碼")])
+    prices = {("0050", d0): {"open": 99.0, "close": 100.0, "prev_close": 98.0}}
+
+    etf_tax = pe.execute_orders(plan.orders, [d0], _lookup(prices))[0].tax
+    from performance import COSTS
+    expected = int(100.0 * 1000 * COSTS["securities_tax"]["etf_rate"])
+    assert etf_tax == expected
+
+
+def test_unfilled_order_records_why_instead_of_vanishing():
+    """漲停鎖死被取消的單要留下 status/defer_reason，之後才稽核得出
+    「為什麼那天沒進場」。"""
+    dates = [date(2026, 12, 14 + i) for i in range(5)]
+    plan = pe.plan_orders(dates[0], _account(), equity=1_000_000.0, cash=1_000_000.0,
+                           positions=[], signals=[_signal()])
+    prices = {}
+    prev = 98.0
+    for d in dates:
+        close = round(prev * 1.1, 2)      # 每天都鎖漲停
+        prices[("2330", d)] = {"open": close, "close": close, "prev_close": prev}
+        prev = close
+
+    fills = pe.execute_orders(plan.orders, dates, _lookup(prices))
+    assert fills == []
+    assert plan.orders[0].status == "cancelled"
+    assert plan.orders[0].defer_reason == "漲停"
+
+
+def test_slippage_scenario_is_passed_in_not_read_from_the_config_file():
+    """滑價情境（0 / 0.1% / 0.3%）是執行時傳進來的，不是去改 trading_costs.yaml
+    ——那份設定檔 commit 進 repo 的值維持 0（見該檔註解）。"""
+    import copy
+
+    from performance import COSTS
+
+    d0 = date(2026, 12, 18)
+    prices = {("2330", d0): {"open": 99.0, "close": 100.0, "prev_close": 98.0}}
+
+    stressed = copy.deepcopy(COSTS)
+    stressed["slippage"]["pct"] = 0.003
+
+    plan_base = pe.plan_orders(d0, _account(), 1_000_000.0, 1_000_000.0, [], [_signal()])
+    plan_slip = pe.plan_orders(d0, _account(), 1_000_000.0, 1_000_000.0, [], [_signal()])
+
+    base = pe.execute_orders(plan_base.orders, [d0], _lookup(prices))[0]
+    slipped = pe.execute_orders(plan_slip.orders, [d0], _lookup(prices), costs=stressed)[0]
+
+    assert base.slippage_amount == 0.0
+    assert slipped.slippage_amount > 0
+    assert slipped.price > base.price, "買單的滑價要往上調（更貴地買進）"
+    assert COSTS["slippage"]["pct"] == 0.0, "不可以改到全域設定"
+
+
+def test_fill_mode_can_be_overridden_for_sensitivity_comparison():
+    """同一批訊號跑兩種成交模式做對照，是 trading_costs.yaml 註解裡指定的
+    「要訂滑價數值就去實測」那條路徑。"""
+    d0, d1 = date(2026, 12, 18), date(2026, 12, 19)
+    prices = {
+        ("2330", d0): {"open": 99.0, "close": 100.0, "prev_close": 98.0},
+        ("2330", d1): {"open": 103.0, "close": 104.0, "prev_close": 100.0},
+    }
+    plan_a = pe.plan_orders(d0, _account(), 1_000_000.0, 1_000_000.0, [], [_signal()])
+    plan_b = pe.plan_orders(d0, _account(), 1_000_000.0, 1_000_000.0, [], [_signal()])
+
+    after_hours = pe.execute_orders(plan_a.orders, [d0, d1], _lookup(prices))[0]
+    next_open = pe.execute_orders(plan_b.orders, [d0, d1], _lookup(prices),
+                                   fill_mode="next_day_open")[0]
+
+    assert after_hours.price == 100.0 and after_hours.fill_date == d0
+    assert next_open.price == 103.0 and next_open.fill_date == d1
+
+
+def test_engine_imports_without_streamlit():
+    """回測與每日排程都是無頭環境。ledger_store 的延遲 import 就是為了這個，
+    有人把它改回模組最上層 import 時這裡會紅。"""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = ("import sys; import paper_engine; "
+            "assert 'streamlit' not in sys.modules, 'paper_engine 把 streamlit 拖進來了'")
+    out = subprocess.run([sys.executable, "-c", code],
+                          cwd=Path(__file__).parent, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr

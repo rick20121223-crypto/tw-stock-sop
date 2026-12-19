@@ -1,0 +1,251 @@
+"""紙上交易／回測共用的執行核心：訊號 → 委託 → 成交。
+
+為什麼需要這個模組：`position_sizing` / `fill_rules` / `performance` 三個
+模組在這之前全 repo 只有測試在呼叫，沒有任何生產程式用過——「訊號→委託→
+成交→損益」這條線從來沒有被接起來過。回測需要它，之後的每日紙上交易也
+需要同一條線。各寫一套的話，回測驗證過的規則會跟實際執行的規則分岔，而
+回測的全部意義就是「驗證實際會執行的那套規則」。
+
+分工（這個模組刻意只做「執行層」，不做判讀）：
+    訊號怎麼來      sop_decision.evaluate_timeframe / combine_timeframes
+    部位規模怎麼算   position_sizing.calc_position_size
+    成交怎麼決定     fill_rules.resolve_fill（模式由 paper_trading.yaml 決定）
+    損益怎麼算      performance.match_fifo / compute_stats
+    合格性          eligibility.is_eligible
+這裡是把它們串起來的那條線，外加兩件「只有串起來才需要決定」的事：停損價
+怎麼查、賣出要賣多少。
+
+兩個明確的簡化（寫在這裡而不是藏在程式碼裡，因為它們會影響回測結論）：
+
+① 賣出減碼＝全部出場。SOP 的「減碼」字面上是部分出場，但 sop_rules.yaml
+   裡**沒有任何減碼比例的規則**（entry_rules.trial/add_position 的
+   implemented 都還是 false）。任何百分比都是我們自己編的數字，而 100%
+   是唯一不用編的那個，所以先全出，並在回測報告的限制欄位寫明。之後老師
+   的減碼比例規則補進 yaml，改這裡一個函式即可。
+
+② 不模擬當沖。盤後定價交易（目前的成交模式）本來就不可能當天買當天賣，
+   所以 `Fill.is_day_trade` 一律 False、證交稅一律不套當沖減半。
+
+ETF 判斷用「代號以 00 開頭」——跟 backtest/data_fetch._is_ordinary_stock_code
+同一個約定（那裡也是用 00 開頭把 ETF/ETN 排除在一般個股之外），只影響
+證交稅率（ETF 0.1% vs 一般股 0.3%）。
+"""
+
+from dataclasses import dataclass, field
+from datetime import date
+from typing import Dict, List, Optional
+
+import pandas as pd
+
+from fill_rules import HaltLookup, PriceLookup, resolve_fill
+from ledger_store import Order
+from performance import (
+    COSTS,
+    PAPER_TRADING,
+    TRADING_RULES,
+    Fill,
+    apply_slippage,
+    calc_fee,
+    calc_sell_tax,
+)
+from position_sizing import calc_position_size, prioritize_candidates
+from sop_decision import RULES
+
+BUY_SIGNALS = ("買進", "加碼")
+SELL_SIGNALS = ("賣出減碼",)
+
+_STOP_LOSS_MA = RULES["entry_rules"]["trial"]["failure_exit"]["stop_loss_ma"]
+_PRIORITY = TRADING_RULES["priority"]
+
+
+@dataclass
+class SignalRow:
+    """一檔股票在某個 as_of 日期的判讀結果 ＋ 執行層需要的價格資料。
+
+    `close` 一律是**實際價（未還原）**：訊號可以用還原價算（除權息會讓
+    指標失真），但下單價格與損益必須是當時真的能成交的價格。
+    """
+    code: str
+    name: str
+    signal: str                       # classify_final 的四個桶之一
+    close: float                      # 實際（未還原）收盤價
+    stop_loss: Optional[float] = None
+    avg_trade_value_20d: float = 0.0   # 同日訊號太多時的排序依據
+    entry_reason_detail: str = ""
+
+
+@dataclass
+class PlanResult:
+    orders: List[Order] = field(default_factory=list)
+    # 被排除的候選與原因，給回測報告/事後稽核用（例如「現金不夠」「沒有
+    # 有效停損價」到底刷掉了多少筆）。不記的話只會看到「這天沒下單」。
+    skipped: List[Dict] = field(default_factory=list)
+
+
+def stop_loss_price(df_day: pd.DataFrame, scenario: Optional[str] = None) -> Optional[float]:
+    """用日線最後一根K棒的防守均線值當停損價。
+
+    均線欄位來自 sop_rules.yaml 的
+    entry_rules.trial.failure_exit.stop_loss_ma.日（default／scenarios），
+    不在程式碼裡寫死——那張表就是老師「進場週期對齊停損週期」那條鐵律的
+    機器可讀版本。
+
+    scenario：指定 scenarios 裡的某一條（MA5／MA35／MA120）跑敏感度對照。
+    不指定就用 default。指定了不存在於 scenarios 的欄位會直接 raise，不會
+    靜默套 default——跟 fill_rules 對未知成交模式的處理同一個態度。
+
+    回傳 None 代表那條均線在這根K棒上還是 NaN（暖身不足）。呼叫端會因此
+    拿不到有效停損價，calc_position_size() 會拒絕核准——這是正確行為，
+    不是要在這裡補一個猜的數字。
+    """
+    cfg = _STOP_LOSS_MA["日"]
+    if scenario is None:
+        ma_col = cfg["default"]
+    elif scenario in cfg["scenarios"]:
+        ma_col = scenario
+    else:
+        raise ValueError(
+            f"未知的停損情境 {scenario!r}，sop_rules.yaml 的 stop_loss_ma.日.scenarios "
+            f"只有 {cfg['scenarios']}"
+        )
+    if df_day.empty or ma_col not in df_day.columns:
+        return None
+    value = df_day.iloc[-1][ma_col]
+    return None if pd.isna(value) else float(value)
+
+
+def plan_orders(as_of_date: date, account, equity: float, cash: float,
+                 positions: List, signals: List[SignalRow],
+                 lot_mode: Optional[str] = None,
+                 universe_version: str = "") -> PlanResult:
+    """把某一天的訊號轉成委託單。純函式：不讀寫任何帳本、不打API。
+
+    account：需要有 max_loss_pct / max_position_pct / max_holdings_count
+    （即 ledger_store.Account）。
+    positions：目前持倉（performance.Position），用來決定賣出股數、以及
+    一筆買單算「新開倉」還是「加碼」。
+    lot_mode：不傳就從 paper_trading.yaml 的 lot_handling.mode 讀（設定檔
+    是單一來源，呼叫端不要各自寫死）。
+
+    現金與持股檔數是**邊配邊扣**的：同一天多筆買訊時，前面的單吃掉現金與
+    空位之後，後面的單要用剩下的額度算。不這樣做的話同一天每筆都用同一個
+    現金餘額試算，加起來會超買。排序由 position_sizing.prioritize_candidates
+    決定（依 trading_rules.yaml 的 priority）。
+    """
+    if lot_mode is None:
+        lot_mode = PAPER_TRADING["lot_handling"]["mode"]
+
+    held = {p.code: p for p in positions}
+    result = PlanResult()
+
+    # --- 賣出：持股且訊號轉為賣出減碼 -> 全部出場（見模組 docstring 簡化①）
+    for row in signals:
+        if row.signal in SELL_SIGNALS and row.code in held:
+            result.orders.append(Order(
+                account_id=account.account_id, code=row.code, side="賣",
+                signal_date=as_of_date, entry_reason=row.signal,
+                entry_reason_detail=row.entry_reason_detail,
+                requested_shares=held[row.code].shares,
+                universe_version=universe_version,
+            ))
+
+    # --- 買進／加碼
+    buy_rows = [r for r in signals if r.signal in BUY_SIGNALS]
+    if not buy_rows:
+        return result
+
+    ranked = prioritize_candidates(
+        [{"row": r, _PRIORITY["sort_key"]: r.avg_trade_value_20d} for r in buy_rows],
+        sort_key=_PRIORITY["sort_key"], descending=_PRIORITY["descending"],
+    )
+
+    remaining_cash = cash
+    holdings_count = len(held)
+    for candidate in ranked:
+        row: SignalRow = candidate["row"]
+        is_add = row.code in held
+        sized = calc_position_size(
+            equity=equity, entry_price=row.close, stop_loss=row.stop_loss,
+            cash_available=remaining_cash,
+            # 加碼不受持股檔數上限限制（部位已經存在，不會多占一個空位）。
+            # calc_position_size() 的 docstring 要求呼叫端自己處理這件事，
+            # 傳 0 就是「這筆不檢查檔數」。
+            current_holdings_count=0 if is_add else holdings_count,
+            account=account, lot_mode=lot_mode,
+        )
+        if not sized.approved:
+            result.skipped.append({
+                "code": row.code, "signal": row.signal,
+                "binding_constraint": sized.binding_constraint,
+                "reasons": sized.reasons, "priority_rank": candidate["priority_rank"],
+            })
+            continue
+
+        result.orders.append(Order(
+            account_id=account.account_id, code=row.code, side="買",
+            signal_date=as_of_date, entry_reason=row.signal,
+            entry_reason_detail=row.entry_reason_detail,
+            planned_stop_loss=row.stop_loss, requested_shares=sized.shares,
+            priority_rank=candidate["priority_rank"],
+            priority_reason=candidate["priority_reason"],
+            universe_version=universe_version,
+        ))
+        remaining_cash -= row.close * sized.shares
+        if not is_add:
+            holdings_count += 1
+
+    return result
+
+
+def _is_etf(code: str) -> bool:
+    """代號以 00 開頭視為 ETF/ETN（見模組 docstring）。只影響證交稅率。"""
+    return str(code).startswith("00")
+
+
+def execute_orders(orders: List[Order], trading_dates: List[date],
+                    price_lookup: PriceLookup,
+                    is_halted: Optional[HaltLookup] = None,
+                    costs: Dict = COSTS,
+                    fill_mode: Optional[str] = None) -> List[Fill]:
+    """把委託單送進成交規則，成交的轉成 Fill（含滑價/手續費/證交稅）。
+
+    會就地更新每張 Order 的 status 與 defer_reason——沒成交的單之後要能被
+    稽核「為什麼沒成交」（漲停鎖死被取消？跌停順延？），不是靜默消失。
+
+    costs：滑價/費率設定，預設讀 trading_costs.yaml。回測要跑滑價情境時
+    （0 / 0.1% / 0.3%）把改過 slippage.pct 的 dict 傳進來，不要去改設定檔。
+    fill_mode：不傳就走 paper_trading.yaml 的 fill_price.mode。
+
+    價格一律來自 price_lookup（實際、未還原價）——訊號可以用還原價，成交
+    與損益不行。
+    """
+    fills = []
+    for order in orders:
+        outcome = resolve_fill(
+            order.code, order.side, order.signal_date, trading_dates, price_lookup,
+            is_halted=is_halted, mode=fill_mode,
+        )
+        order.status = outcome.status
+        order.defer_reason = outcome.defer_reason or ""
+        if not outcome.filled:
+            continue
+
+        price, slippage_amount = apply_slippage(
+            outcome.fill_price, order.requested_shares, order.side, costs)
+        fee = calc_fee(price, order.requested_shares, costs)
+        tax = 0.0
+        if order.side == "賣":
+            tax = calc_sell_tax(price, order.requested_shares, is_etf=_is_etf(order.code),
+                                 # 盤後定價不可能當天買當天賣（見模組 docstring 簡化②）
+                                 is_day_trade=False, costs=costs,
+                                 trade_date=outcome.fill_date)
+        fills.append(Fill(
+            account_id=order.account_id, code=order.code, side=order.side,
+            price=price, shares=order.requested_shares, fill_date=outcome.fill_date,
+            fee=fee, tax=tax, source="system",
+            planned_stop_loss=order.planned_stop_loss if order.side == "買" else None,
+            exit_reason=order.entry_reason if order.side == "賣" else "",
+            order_id=order.id, universe_version=order.universe_version,
+            slippage_amount=slippage_amount,
+        ))
+    return fills
