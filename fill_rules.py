@@ -4,16 +4,22 @@
 是目前使用中的策略入口，之後要換別的規則只要改它呼叫的函式即可，不用
 改呼叫端程式碼。
 
-成交時機與價格（2026-11更新，見paper_trading.yaml的fill_price.mode）：
-主帳本預設策略改為`after_hours_fixed_price()`，模擬台股真實存在的「盤後
-定價交易」——訊號當天13:30收盤、收盤價已確定後，14:00-14:30這個時間窗
-用那個已知的收盤價下單，所以不是前視偏誤（跟用「訊號產生當下還沒收盤
-的價格」不同，收盤價在下單那一刻已經是過去發生的事實）。舊策略
-`default_defer_to_next_day()`（訊號次日開盤價成交）完整保留在這個檔案
-裡，沒有被取代掉程式碼本身，只是不再是`resolve_fill()`的預設——之後
-想換回來，或某個帳戶想用不同策略，直接改`resolve_fill()`裡呼叫的函式
-即可。回測、每日紙上交易、交易日誌手動輸入都共用`resolve_fill()`這一條
-規則，不能各自寫一套。
+成交時機與價格：`resolve_fill()`依`paper_trading.yaml`的`fill_price.mode`
+分派到對應策略，**不在程式碼裡寫死**（這份檔案原本直接呼叫
+`after_hours_fixed_price`，等於那個yaml設定寫了沒人讀，改設定檔不會改變
+任何行為）。目前支援兩種，都完整保留在這個檔案裡：
+  - `after_hours_fixed_price`（yaml目前的設定）：模擬台股真實存在的「盤後
+    定價交易」——訊號當天13:30收盤、收盤價已確定後，14:00-14:30這個時間窗
+    用那個已知的收盤價下單，所以不是前視偏誤（跟用「訊號產生當下還沒收盤
+    的價格」不同，收盤價在下單那一刻已經是過去發生的事實）。
+  - `next_day_open`：訊號次日開盤價成交，對應`default_defer_to_next_day()`。
+未知的mode直接丟ValueError、不靜默退回預設——設定檔打錯字卻照跑一套不是
+你以為的規則，比直接壞掉危險得多。
+回測、每日紙上交易、交易日誌手動輸入都共用`resolve_fill()`這一條規則，
+不能各自寫一套。
+
+漲跌停幅度與順延上限同理，一律從`trading_rules.yaml`讀（`market_structure.
+price_limit_pct`、`fill_defer.*`），不再在函式預設值裡各寫一份字面量。
 
 買賣不對稱：買單遇漲停鎖住，最多順延`max_buy_defer_days`個交易日（含
 signal_date當天起算的第1次嘗試），超過就直接取消（status="cancelled"）
@@ -42,6 +48,18 @@ TWSE處置公告），只有賣單會用到。跌停鎖住跟處置/暫停交易
 from dataclasses import dataclass
 from datetime import date
 from typing import Callable, Dict, List, Optional
+
+from performance import PAPER_TRADING, TRADING_RULES
+
+# 這三個數字的單一來源是 trading_rules.yaml，不要在函式預設值裡各寫一份
+# 字面量（原本 limit_pct=0.10 只存在於程式碼、yaml 完全沒有；
+# max_buy_defer_days=3 則是 yaml 有、程式碼又寫死一個3，兩邊各一份）。
+# 刻意用直接索引不用 .get()：少了這些鍵代表設定檔壞了，應該在匯入時就
+# 大聲壞掉，不要靜默套一個預設值繼續跑（跟 eligibility.py 讀設定的寫法
+# 一致）。
+DEFAULT_LIMIT_PCT = TRADING_RULES["market_structure"]["price_limit_pct"]
+DEFAULT_MAX_BUY_DEFER_DAYS = TRADING_RULES["fill_defer"]["buy_max_defer_days"]
+DEFAULT_MAX_SELL_DEFER_DAYS = TRADING_RULES["fill_defer"]["sell_max_defer_days"]
 
 # price_lookup(code, date) -> {"open": float, "close": float, "prev_close": float}
 # 或 None（查無資料）
@@ -75,9 +93,9 @@ def _is_locked(side: str, close: float, prev_close: float, limit_pct: float) -> 
 
 def default_defer_to_next_day(code: str, side: str, signal_date: date,
                                trading_dates: List[date], price_lookup: PriceLookup,
-                               limit_pct: float = 0.10,
-                               max_buy_defer_days: int = 3,
-                               max_sell_defer_days: Optional[int] = None,
+                               limit_pct: float = DEFAULT_LIMIT_PCT,
+                               max_buy_defer_days: int = DEFAULT_MAX_BUY_DEFER_DAYS,
+                               max_sell_defer_days: Optional[int] = DEFAULT_MAX_SELL_DEFER_DAYS,
                                is_halted: Optional[HaltLookup] = None) -> FillOutcome:
     """預設策略：在signal_date之後的第一個交易日用那天的開盤價成交；若
     那天「鎖住」（買單遇漲停／賣單遇跌停，用收盤價判斷），順延到下一個
@@ -132,9 +150,9 @@ def default_defer_to_next_day(code: str, side: str, signal_date: date,
 
 
 def after_hours_fixed_price(code: str, side: str, signal_date: date, trading_dates: List[date],
-                             price_lookup: PriceLookup, limit_pct: float = 0.10,
-                             max_buy_defer_days: int = 3,
-                             max_sell_defer_days: Optional[int] = None,
+                             price_lookup: PriceLookup, limit_pct: float = DEFAULT_LIMIT_PCT,
+                             max_buy_defer_days: int = DEFAULT_MAX_BUY_DEFER_DAYS,
+                             max_sell_defer_days: Optional[int] = DEFAULT_MAX_SELL_DEFER_DAYS,
                              is_halted: Optional[HaltLookup] = None) -> FillOutcome:
     """盤後定價交易策略：用signal_date當天（已收盤、價格已確定）起算的
     收盤價下單，鎖住時往後順延，一樣用當天收盤價。跟`default_defer_to_
@@ -171,13 +189,30 @@ def after_hours_fixed_price(code: str, side: str, signal_date: date, trading_dat
     return FillOutcome(filled=False, status="deferred", defer_reason=last_defer_reason)
 
 
+# mode 字串 -> 策略函式。yaml 的 fill_price.mode 就是用這裡的鍵。
+FILL_STRATEGIES = {
+    "after_hours_fixed_price": after_hours_fixed_price,
+    "next_day_open": default_defer_to_next_day,
+}
+
+
 def resolve_fill(code: str, side: str, signal_date: date, trading_dates: List[date],
-                  price_lookup: PriceLookup, limit_pct: float = 0.10,
-                  max_buy_defer_days: int = 3,
-                  max_sell_defer_days: Optional[int] = None,
-                  is_halted: Optional[HaltLookup] = None) -> FillOutcome:
-    """目前使用中的成交規則入口，預設行為=after_hours_fixed_price（盤後
-    定價交易，訊號當天收盤價）。要換別的策略時（例如改回次日開盤價），
-    呼叫端改引用別的函式即可，不用改這個函式的呼叫方式。"""
-    return after_hours_fixed_price(code, side, signal_date, trading_dates, price_lookup,
-                                    limit_pct, max_buy_defer_days, max_sell_defer_days, is_halted)
+                  price_lookup: PriceLookup, limit_pct: float = DEFAULT_LIMIT_PCT,
+                  max_buy_defer_days: int = DEFAULT_MAX_BUY_DEFER_DAYS,
+                  max_sell_defer_days: Optional[int] = DEFAULT_MAX_SELL_DEFER_DAYS,
+                  is_halted: Optional[HaltLookup] = None,
+                  mode: Optional[str] = None) -> FillOutcome:
+    """目前使用中的成交規則入口。策略由`paper_trading.yaml`的
+    `fill_price.mode`決定（見模組docstring），不寫死在程式碼裡。
+
+    mode：明確指定時蓋過設定檔，給測試與「想拿另一種模式做敏感度對照」
+    的回測用（例如同一批訊號各跑一次盤後定價與次日開盤，比較差多少）。
+    正常生產路徑不要傳，讓它走設定檔，否則就回到「設定檔寫了沒人讀」。"""
+    mode = mode or PAPER_TRADING["fill_price"]["mode"]
+    if mode not in FILL_STRATEGIES:
+        raise ValueError(
+            f"未知的成交價模式 {mode!r}（來自 paper_trading.yaml 的 "
+            f"fill_price.mode）。可用的有：{sorted(FILL_STRATEGIES)}"
+        )
+    return FILL_STRATEGIES[mode](code, side, signal_date, trading_dates, price_lookup,
+                                 limit_pct, max_buy_defer_days, max_sell_defer_days, is_halted)

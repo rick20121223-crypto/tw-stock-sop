@@ -31,6 +31,16 @@ eligibility:
   exclude_new_listing: true         # 排除上市未滿一定交易日數的新股
   new_listing_min_trading_days: 60  # 上市未滿此交易日數視為新股（用日曆天數近似，非精確交易日曆）
 
+market_structure:
+  # 台股現行法定漲跌幅，買賣單「鎖死」的判斷基準（見fill_rules._is_locked）。
+  # 原本只存在於 fill_rules.py 的函式預設值裡（limit_pct=0.10），設定檔完全
+  # 沒有——放這裡是因為這份檔案開頭就說了「市場結構/系統政策層級的數字」，
+  # 漲跌幅跟 trading_costs.yaml 的稅率同一個性質，都是法規給的、不是策略參數。
+  price_limit_pct: 0.10
+  # ⚠️ 本系統**不涵蓋**的無漲跌幅/不同幅度例外，一律寫進回測報告的限制欄位，
+  # 不自己猜著實作：興櫃股票無漲跌幅限制、上市櫃首5個交易日無漲跌幅限制、
+  # ETF依標的市場而異（國外成分ETF無漲跌幅）。目前一律套用上面那個 10%。
+
 fill_defer:
   buy_max_defer_days: 3       # 漲停鎖死，買單最多順延幾個交易日（盤後定價策略下含訊號當天起算的第1次嘗試），超過就取消
   sell_max_defer_days: null   # 跌停鎖死，賣單不設上限，順延到賣出為止
