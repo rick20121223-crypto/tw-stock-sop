@@ -8,15 +8,28 @@ historical_backtest.py 只回放週+日、沒有這層，實測買進發生率�
 7.8 倍（回放 6.86 筆/檔/年 vs 線上 0.88 筆/檔/年），所以現有回放不能代表
 線上系統的實際表現。
 
-Fugle 不保留足夠久的分K歷史（historical_backtest.py 開頭已說明免費方案拿
-不到夠久的分K），這層只能靠「從現在開始每天存」慢慢累積。存檔用的是排程
-本來就為了判讀而抓的 DataFrame（full_check(include_dataframes=True)），
-不另外打 API、不多花 Fugle 額度。
+Fugle 的歷史分K是「滾動視窗」：probe_fugle_intraday_depth.py 實測 60分約
+350天、5分約300天內都沒有被截斷（單次請求 from~to 必須<365天是 API 的硬
+限制，跟資料本身保留多久是兩回事），但再往前就拿不到，而且那個視窗會隨
+時間往前滑掉。所以封存檔的價值不是「Fugle 拿不到」，是「Fugle 之後會弄
+丟」——這裡是永久紀錄。歷史深度由 backfill_intraday_archive.py 一次性回填
+補齊，之後靠排程每天往後累積。日常存檔用的是排程本來就為了判讀而抓的
+DataFrame（full_check(include_dataframes=True)），不另外打 API、不多花
+Fugle 額度。
 
-檔案結構：data/intraday_60/<交易日>.csv、data/intraday_5/<交易日>.csv，
+檔案結構：data/intraday_60/<交易日>.csv.gz、data/intraday_5/<交易日>.csv.gz，
 一個交易日一個檔，裡面含當天所有觀察清單股票的K棒。只存原始OHLCV，不存
 算過的指標欄位——回測時重算指標即可，存了只是讓檔案變大、而且指標邏輯
 一改這些欄位就過期。
+
+為什麼壓縮：分K一天就是 60分約15KB＋5分約150KB（5分一天54根、60分5根），
+一年約40MB，而這些檔案要進版控、git 會永久保留每一版 blob。實測壓縮比
+5分6.0x、60分4.3x。副檔名帶 .gz 時 pandas 的 to_csv()/read_csv() 會自動
+壓縮/解壓，讀寫端的程式碼完全不用改。寫出時固定 mtime=0：gzip 標頭預設
+會嵌入寫檔當下的時間，不固定的話同一份資料每次寫出都是不同的位元組，
+git 會看成有變動。
+舊的未壓縮 .csv 仍然讀得到也仍然算「這天已經存過」（見 _existing_path），
+只是不再產生新的——這是為了讓還沒跑過遷移的工作目錄不會重抓重寫。
 
 刻意「同一個交易日只寫一次、已存在就跳過」：
 - 盤後的分K不會再變，重寫只會讓 git 每天重新存一份整檔
@@ -36,6 +49,13 @@ DATA_DIR = Path(__file__).parent / "data"
 # 因為一個檔案裡混了整份觀察清單的股票。
 BAR_COLUMNS = ["date", "open", "max", "min", "close", "volume"]
 
+# 新檔一律寫壓縮檔（理由見模組開頭）。讀取端/「這天存過了沒」的判斷要同時
+# 認得舊的未壓縮檔，順序就是這個 tuple 的順序（新格式優先）。
+ARCHIVE_SUFFIXES = (".csv.gz", ".csv")
+# gzip 標頭預設嵌入寫檔時間，固定成0才能讓「同樣內容＝同樣位元組」，
+# 不然每次寫出都是新的 blob。
+_GZIP_OPTS = {"method": "gzip", "mtime": 0}
+
 # notify_email.py 用 ThreadPoolExecutor 同時跑好幾檔，collect() 會被多個
 # 執行緒呼叫，所以緩衝區要上鎖。寫檔集中在最後的 flush() 一次做完，不在
 # 各執行緒裡各自開檔案，避免同一個交易日的檔案被並行讀寫。
@@ -50,6 +70,16 @@ def archive_dir(timeframe: str) -> Path:
     """timeframe 傳 full_check 的週期名（"60分"/"5分"）或純數字（"60"/"5"）
     都可以，一律正規化成 data/intraday_<數字>/。"""
     return DATA_DIR / f"intraday_{timeframe.replace('分', '')}"
+
+
+def _existing_path(timeframe: str, day: str):
+    """這個交易日已經存過的檔（含舊的未壓縮 .csv），都沒有就回傳 None。"""
+    out_dir = archive_dir(timeframe)
+    for suffix in ARCHIVE_SUFFIXES:
+        candidate = out_dir / f"{day}{suffix}"
+        if candidate.exists():
+            return candidate
+    return None
 
 
 def collect(df: pd.DataFrame, timeframe: str, code: str) -> None:
@@ -101,12 +131,12 @@ def flush() -> dict:
 
         count = 0
         for day, group in merged.groupby("_trading_day"):
-            target = out_dir / f"{day}.csv"
-            if target.exists():
+            if _existing_path(timeframe, day) is not None:
                 continue
+            target = out_dir / f"{day}{ARCHIVE_SUFFIXES[0]}"
             group.drop(columns=["_trading_day"]).sort_values(
                 ["code", "date"]
-            ).to_csv(target, index=False, encoding="utf-8")
+            ).to_csv(target, index=False, encoding="utf-8", compression=_GZIP_OPTS)
             count += 1
         written[timeframe] = count
 

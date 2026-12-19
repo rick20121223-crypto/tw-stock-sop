@@ -47,8 +47,8 @@ class IntradayArchiveTest(unittest.TestCase):
 
         self.assertEqual(written["60分"], 2)
         out = ia.archive_dir("60分")
-        self.assertTrue((out / "2026-11-30.csv").exists())
-        self.assertTrue((out / "2026-12-01.csv").exists())
+        self.assertTrue((out / "2026-11-30.csv.gz").exists())
+        self.assertTrue((out / "2026-12-01.csv.gz").exists())
 
     def test_timeframe_name_normalised(self):
         """"60分" 與 "60" 要落在同一個目錄，避免存出兩套。"""
@@ -60,15 +60,15 @@ class IntradayArchiveTest(unittest.TestCase):
         整檔。備援排程一天跑三次也不該改到已存在的檔。"""
         ia.collect(_bars("2026-12-01", ["09:00:00"]), "60分", "2330")
         ia.flush()
-        target = ia.archive_dir("60分") / "2026-12-01.csv"
-        before = target.read_text(encoding="utf-8")
+        target = ia.archive_dir("60分") / "2026-12-01.csv.gz"
+        before = target.read_bytes()
 
         # 第二次用不同內容再存同一天
         ia.collect(_bars("2026-12-01", ["09:00:00"], code_price=999.0), "60分", "2330")
         written = ia.flush()
 
         self.assertEqual(written["60分"], 0)
-        self.assertEqual(target.read_text(encoding="utf-8"), before)
+        self.assertEqual(target.read_bytes(), before)
 
     def test_only_raw_bar_columns_are_stored(self):
         """指標欄位不入檔——回測時重算即可，而且指標邏輯一改就過期。"""
@@ -78,7 +78,7 @@ class IntradayArchiveTest(unittest.TestCase):
         ia.collect(df, "60分", "2330")
         ia.flush()
 
-        saved = pd.read_csv(ia.archive_dir("60分") / "2026-12-01.csv")
+        saved = pd.read_csv(ia.archive_dir("60分") / "2026-12-01.csv.gz")
         self.assertEqual(list(saved.columns), ia.BAR_COLUMNS + ["code"])
 
     def test_multiple_stocks_share_one_day_file(self):
@@ -86,7 +86,7 @@ class IntradayArchiveTest(unittest.TestCase):
         ia.collect(_bars("2026-12-01", ["09:00:00"]), "60分", "2344")
         ia.flush()
 
-        saved = pd.read_csv(ia.archive_dir("60分") / "2026-12-01.csv")
+        saved = pd.read_csv(ia.archive_dir("60分") / "2026-12-01.csv.gz")
         self.assertEqual(sorted(saved["code"].astype(str).unique()), ["2330", "2344"])
 
     def test_empty_or_malformed_input_is_ignored(self):
@@ -111,6 +111,48 @@ class IntradayArchiveTest(unittest.TestCase):
         self.assertIn("缺少欄位", fake_print.call_args[0][0])
         self.assertEqual(ia.flush(), {})
 
+    def test_written_file_is_gzip_and_readable(self):
+        """新檔一律是 gzip（理由見模組docstring：這些檔要進版控，分K一年
+        約40MB），而且 pandas 要能直接依副檔名讀回來。"""
+        ia.collect(_bars("2026-12-01", ["09:00:00", "10:00:00"]), "60分", "2330")
+        ia.flush()
+
+        target = ia.archive_dir("60分") / "2026-12-01.csv.gz"
+        self.assertEqual(target.read_bytes()[:2], b"\x1f\x8b", "不是 gzip 檔")
+        saved = pd.read_csv(target)
+        self.assertEqual(len(saved), 2)
+        self.assertEqual(list(saved.columns), ia.BAR_COLUMNS + ["code"])
+
+    def test_same_content_writes_identical_bytes(self):
+        """同樣內容要產生同樣的位元組——gzip 標頭預設會嵌入寫檔時間，沒有
+        固定 mtime 的話每天寫出都是新的 blob，進版控後 git 會看成有變動。"""
+        ia.collect(_bars("2026-12-01", ["09:00:00"]), "60分", "2330")
+        ia.flush()
+        first = (ia.archive_dir("60分") / "2026-12-01.csv.gz").read_bytes()
+
+        (ia.archive_dir("60分") / "2026-12-01.csv.gz").unlink()
+        ia.collect(_bars("2026-12-01", ["09:00:00"]), "60分", "2330")
+        ia.flush()
+        second = (ia.archive_dir("60分") / "2026-12-01.csv.gz").read_bytes()
+
+        self.assertEqual(first, second)
+
+    def test_legacy_uncompressed_day_counts_as_existing(self):
+        """舊的未壓縮 .csv 仍然算「這天存過了」：還沒跑過遷移的工作目錄
+        不該把整段歷史重抓、重寫成 .gz。"""
+        out_dir = ia.archive_dir("60分")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        legacy = out_dir / "2026-12-01.csv"
+        legacy.write_text("date,open,max,min,close,volume,code\n", encoding="utf-8")
+
+        ia.collect(_bars("2026-12-01", ["09:00:00"]), "60分", "2330")
+        written = ia.flush()
+
+        self.assertEqual(written["60分"], 0)
+        self.assertFalse((out_dir / "2026-12-01.csv.gz").exists())
+        self.assertEqual(legacy.read_text(encoding="utf-8"),
+                          "date,open,max,min,close,volume,code\n")
+
     def test_flush_clears_buffer(self):
         ia.collect(_bars("2026-12-01", ["09:00:00"]), "60分", "2330")
         ia.flush()
@@ -131,7 +173,7 @@ class IntradayArchiveTest(unittest.TestCase):
             t.join()
         ia.flush()
 
-        saved = pd.read_csv(ia.archive_dir("60分") / "2026-12-01.csv")
+        saved = pd.read_csv(ia.archive_dir("60分") / "2026-12-01.csv.gz")
         self.assertEqual(len(saved), len(codes))
         self.assertEqual(sorted(saved["code"].astype(str).unique()), sorted(codes))
 
