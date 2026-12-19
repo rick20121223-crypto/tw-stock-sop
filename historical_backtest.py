@@ -31,11 +31,14 @@ data/signal_log.csv「已經真的跑過、記錄下來」的訊號，歷史長�
 日期有關（不完整週K的保護邏輯見stock_core.build_weekly()，全repo共用
 同一份）。
 
-唯一例外：W底/M頭/三角收斂型態偵測用了rolling(center=True)，技術上涉及
-「往後看」，歷史回放時有一點點資料洩漏，但sop_decision.py裡明文規定這
-三個偵測函式「永遠不直接產生買賣結論」，只影響輔助文字說明，不影響這支
-腳本實際量測的「加碼/買進/觀望/賣出減碼」分類結果，所以不影響回測的
-量化結論。
+關於rolling(center=True)：W底/M頭/三角收斂/整理平台的擺動點偵測
+（sop_decision._find_pivot_points）用了它，所以這裡原本掛著「歷史回放時
+有一點點資料洩漏」的免責聲明。**那個擔心是多餘的，現在有測試證明**：
+center=True 只往「切片之內」的後方看，而切片的右端就是as-of日期本身，
+相對as-of並沒有未來資料。test_as_of_date_no_lookahead.py 用會觸發平台/
+型態偵測的震盪資料驗證過——在資料尾端接上未來K棒之後，as-of當天的結論、
+理由、但書全部逐字不變（而且那支測試會檢查型態偵測真的有被觸發，不會
+因為合成資料太平滑而默默失去涵蓋範圍）。
 
 用法（在專案資料夾內執行）：
     python3 historical_backtest.py [FinMind_Token] [回測月數=6]

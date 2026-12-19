@@ -31,6 +31,12 @@ git 會看成有變動。
 舊的未壓縮 .csv 仍然讀得到也仍然算「這天已經存過」（見 _existing_path），
 只是不再產生新的——這是為了讓還沒跑過遷移的工作目錄不會重抓重寫。
 
+讀取側（bars_as_of）：回測要「某一檔在某個 as_of 日期當天及以前的所有分K」。
+封存是一天一個檔，逐次呼叫去開 200 多個 gz 檔會慢到不能用（回測是
+檔數 x as_of天數 次呼叫），所以 load_archive() 把整個目錄讀成一份
+DataFrame 並在模組層快取，bars_as_of() 只是對它做切片。快取以「週期 +
+目錄路徑」為鍵（測試會改 DATA_DIR），flush() 寫出新檔後會自動失效。
+
 刻意「同一個交易日只寫一次、已存在就跳過」：
 - 盤後的分K不會再變，重寫只會讓 git 每天重新存一份整檔
 - 第一次執行時 get_intraday_data 的預設 lookback（60分 120 天、5分 20 天）
@@ -107,6 +113,69 @@ def collect(df: pd.DataFrame, timeframe: str, code: str) -> None:
         _buffer.append((timeframe, slim))
 
 
+# ------------------------------------------------------------------
+# 讀取側：給回測用（見模組開頭「讀取側」說明）
+# ------------------------------------------------------------------
+# {(週期, 目錄路徑字串): DataFrame}。以目錄路徑為鍵的一部分，測試改
+# DATA_DIR 時不會拿到別的目錄的快取。
+_archive_cache = {}
+
+
+def clear_cache() -> None:
+    """清掉 load_archive() 的快取。測試換 DATA_DIR、或程式中途又寫入新檔
+    時呼叫（flush() 會自己呼叫）。"""
+    with _lock:
+        _archive_cache.clear()
+
+
+def load_archive(timeframe: str) -> pd.DataFrame:
+    """把某個週期的整個封存目錄讀成一份 DataFrame（模組層快取）。
+
+    回傳欄位＝BAR_COLUMNS + ["code", "_trading_day"]，依 (code, date) 排序。
+    目錄不存在或裡面沒有檔案時回傳空 DataFrame（不是錯誤——那就是「這個
+    週期還沒有任何封存」）。
+
+    `_trading_day` 取 date 的前10碼，跟 flush() 拆檔用的是同一個約定
+    （分K的 date 是帶時區的完整時間戳，例如
+    2026-12-18T09:00:00.000+08:00）。刻意用字串比大小而不是轉成
+    Timestamp：封存檔名本身就是交易日字串，YYYY-MM-DD 的字典序等同日期
+    順序，省掉幾十萬列的時間解析。
+    """
+    out_dir = archive_dir(timeframe)
+    cache_key = (timeframe, str(out_dir))
+    with _lock:
+        if cache_key in _archive_cache:
+            return _archive_cache[cache_key]
+
+    files = sorted(out_dir.glob("*.csv.gz")) + sorted(out_dir.glob("*.csv"))
+    frames = [pd.read_csv(f, dtype={"code": str}) for f in files]
+    if frames:
+        merged = pd.concat(frames, ignore_index=True)
+        merged["_trading_day"] = merged["date"].astype(str).str[:10]
+        merged = merged.sort_values(["code", "date"]).reset_index(drop=True)
+    else:
+        merged = pd.DataFrame(columns=BAR_COLUMNS + ["code", "_trading_day"])
+
+    with _lock:
+        _archive_cache[cache_key] = merged
+    return merged
+
+
+def bars_as_of(timeframe: str, code: str, as_of_date: str) -> pd.DataFrame:
+    """某一檔在 as_of_date（**含**當天）以前的所有分K，依時間升冪。
+
+    這是回測「只能用當日及以前的資料」那條規則在分K這一側的落點：切片一律
+    用交易日字串比較，as_of 之後的K棒不可能漏進來。回傳的是複本，呼叫端
+    可以安全地往上疊指標欄位。
+    """
+    archive = load_archive(timeframe)
+    if archive.empty:
+        return archive.copy()
+    as_of_day = str(as_of_date)[:10]
+    mask = (archive["code"] == str(code)) & (archive["_trading_day"] <= as_of_day)
+    return archive.loc[mask, BAR_COLUMNS].sort_values("date").reset_index(drop=True)
+
+
 def flush() -> dict:
     """把緩衝區依「週期 + 交易日」拆開寫檔，回傳 {週期: 新寫入的交易日數}。
 
@@ -140,4 +209,8 @@ def flush() -> dict:
             count += 1
         written[timeframe] = count
 
+    # 寫出新檔之後 load_archive() 的快取就過期了（同一個行程裡先存檔再回測
+    # 的話會讀到舊的）。只有真的寫了東西才清，免得每次 flush 都讓回測重讀。
+    if any(written.values()):
+        clear_cache()
     return written
