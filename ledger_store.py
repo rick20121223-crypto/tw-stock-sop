@@ -32,8 +32,6 @@ from pathlib import Path
 from typing import List, Optional
 from uuid import uuid4
 
-import streamlit as st
-
 from performance import TRADING_RULES, CorporateAction, DailyEquity, Fill, Position, compute_positions
 
 DATA_DIR = Path(__file__).parent / "data" / "paper_trading"
@@ -98,10 +96,22 @@ class NextDayTodo:
     created_at: Optional[datetime] = None
 
 
+# streamlit 刻意延遲到函式內部才 import（跟下面 get_ledger_store() 延後
+# import google_sheets_store 同一個手法，只是理由不同）：這個模組的
+# dataclass（Account/Order/NextDayTodo）與 store 介面要能在「沒有
+# streamlit 的環境」裡使用——回測引擎、未來的每日紙上交易排程都是純
+# Python 程式，不該為了拿一個 dataclass 就把整個 streamlit 載進來。
+# st 只有下面這兩個函式真的需要（讀 secrets、畫 PIN 輸入框），兩者本來
+# 就只有 Streamlit 頁面會呼叫。
 def get_secret(key: str) -> str:
     try:
+        import streamlit as st
+
         return st.secrets.get(key, "")
     except Exception:
+        # 包含 ImportError（根本沒裝/沒在 streamlit 環境裡跑）：此時「查不到
+        # 這個 secret」就是正確答案，get_ledger_store() 會因此退回
+        # CSVLedgerStore，正是無頭環境想要的行為。
         return ""
 
 
@@ -110,6 +120,8 @@ def require_pin() -> bool:
     stop()，不要往下執行任何交易資料的讀寫/顯示。沒設定JOURNAL_PIN時
     fail closed——直接鎖住整頁（回傳False），不是放行，避免忘記設定PIN
     時交易資料對任何打開這個網址的人都公開可寫/可讀。"""
+    import streamlit as st  # 只有 Streamlit 頁面會呼叫，見 get_secret() 上方說明
+
     configured_pin = get_secret("JOURNAL_PIN")
     if not configured_pin:
         st.error("尚未設定 JOURNAL_PIN，此頁已鎖定。請在 secrets 設定 JOURNAL_PIN 後才能使用。")

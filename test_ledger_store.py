@@ -1,8 +1,10 @@
+import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from dataclasses import fields
 
@@ -297,26 +299,57 @@ class TestAccountDefaultsSingleSource(unittest.TestCase):
         self.assertAlmostEqual(_ACCOUNT_DEFAULTS["max_loss_pct"], 0.01)
 
 
+@contextmanager
+def _fake_streamlit():
+    """require_pin()／get_secret() 現在是在函式內部才 import streamlit（理由見
+    ledger_store.get_secret() 上方的說明：這個模組要能在沒有 streamlit 的
+    無頭環境裡匯入），所以不能再 patch ledger_store.st 那個模組屬性——它
+    不存在了。改成把假的 streamlit 塞進 sys.modules，讓函式裡那行 import
+    拿到它。"""
+    mock_st = MagicMock()
+    with patch.dict(sys.modules, {"streamlit": mock_st}):
+        yield mock_st
+
+
+class TestHeadlessImport(unittest.TestCase):
+    """ledger_store 必須能在沒有 streamlit 的環境裡匯入。
+
+    回測引擎與未來的每日紙上交易排程都是純 Python、不經過 Streamlit，但都
+    要用到這裡的 Account/Order/NextDayTodo 與 store 介面。用子行程驗證是
+    因為同一個 pytest 行程裡別的測試可能已經把 streamlit 載進來了，在行程
+    內檢查 sys.modules 會是同義反覆。"""
+
+    def test_importing_ledger_store_does_not_import_streamlit(self):
+        import subprocess
+
+        code = (
+            "import sys; import ledger_store; "
+            "assert 'streamlit' not in sys.modules, 'ledger_store 把 streamlit 拖進來了'; "
+            "ledger_store.Account('a', 'l'); "
+            "assert ledger_store.get_ledger_store().__class__.__name__ == 'CSVLedgerStore'"
+        )
+        result = subprocess.run([sys.executable, "-c", code],
+                                 cwd=Path(__file__).parent, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 class TestRequirePin(unittest.TestCase):
     def test_locked_when_pin_not_configured(self):
         """fail closed：沒設定JOURNAL_PIN時回傳False鎖住整頁，不是放行。"""
-        with patch("ledger_store.get_secret", return_value=""), \
-             patch("ledger_store.st") as mock_st:
+        with patch("ledger_store.get_secret", return_value=""), _fake_streamlit() as mock_st:
             result = require_pin()
         self.assertFalse(result)
         mock_st.error.assert_called_once()
 
     def test_locked_when_wrong_pin_entered(self):
-        with patch("ledger_store.get_secret", return_value="1234"), \
-             patch("ledger_store.st") as mock_st:
+        with patch("ledger_store.get_secret", return_value="1234"), _fake_streamlit() as mock_st:
             mock_st.session_state = {}
             mock_st.text_input.return_value = "9999"
             result = require_pin()
         self.assertFalse(result)
 
     def test_unlocked_when_correct_pin_entered(self):
-        with patch("ledger_store.get_secret", return_value="1234"), \
-             patch("ledger_store.st") as mock_st:
+        with patch("ledger_store.get_secret", return_value="1234"), _fake_streamlit() as mock_st:
             mock_st.session_state = {}
             mock_st.text_input.return_value = "1234"
             result = require_pin()
@@ -324,16 +357,14 @@ class TestRequirePin(unittest.TestCase):
         self.assertTrue(mock_st.session_state["journal_unlocked"])
 
     def test_stays_unlocked_once_session_state_set(self):
-        with patch("ledger_store.get_secret", return_value="1234"), \
-             patch("ledger_store.st") as mock_st:
+        with patch("ledger_store.get_secret", return_value="1234"), _fake_streamlit() as mock_st:
             mock_st.session_state = {"journal_unlocked": True}
             result = require_pin()
         self.assertTrue(result)
 
     def test_empty_input_locked_without_error_message(self):
         """還沒輸入任何字（空字串）時不該顯示「PIN錯誤」，只是單純鎖住。"""
-        with patch("ledger_store.get_secret", return_value="1234"), \
-             patch("ledger_store.st") as mock_st:
+        with patch("ledger_store.get_secret", return_value="1234"), _fake_streamlit() as mock_st:
             mock_st.session_state = {}
             mock_st.text_input.return_value = ""
             result = require_pin()
