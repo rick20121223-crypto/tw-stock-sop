@@ -35,9 +35,9 @@ import pandas as pd
 
 import sop_decision as sd
 from backtest_signal_log import FORWARD_WINDOWS, _forward_returns
-from historical_backtest import WARMUP_CALENDAR_DAYS, _build_weekly
+from historical_backtest import WARMUP_CALENDAR_DAYS
 from sop_decision import Verdict, classify_final, combine_timeframes, evaluate_timeframe
-from stock_core import STOCK_NAME_MAP, FAST_MA, KEY_MA, get_stock_data, ma_slope, run_all_indicators, unique_watchlist
+from stock_core import STOCK_NAME_MAP, FAST_MA, KEY_MA, build_weekly, get_stock_data, ma_slope, run_all_indicators, unique_watchlist
 
 BACKTEST_MONTHS_DEFAULT = 24
 
@@ -189,7 +189,7 @@ def _evaluate_both(df_day_full: pd.DataFrame, as_of_date: str):
     day_slice = df_day_full[df_day_full["date"] <= as_of_date]
     if day_slice.empty:
         return None
-    week_slice = _build_weekly(day_slice)
+    week_slice = build_weekly(day_slice)
     if week_slice.empty:
         return None
     week_slice = run_all_indicators(week_slice, "週")

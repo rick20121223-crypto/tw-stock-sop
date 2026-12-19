@@ -9,7 +9,7 @@ A) 日35MA支撐＋站穩5/10日線：日線生死線(MA35)上揚且站上、同
 
 B) 週KD金叉＋站穩週5MA/週35MA(生死線向上)：完全新的條件，程式裡原本
    沒有KD這個指標，這裡用台股慣用的KD公式（RSV 9週期、K/D各用2/3舊值+
-   1/3新值平滑，初始值50）現算，套在_build_weekly()重建出來的週線上。
+   1/3新值平滑，初始值50）現算，套在build_weekly()重建出來的週線上。
 
 兩個都只看過去資料，可以在完整歷史上一次算好整段序列，不用逐日切片
 重建sop_decision.py的判讀。
@@ -25,10 +25,9 @@ from datetime import date, timedelta
 import pandas as pd
 
 from backtest_signal_log import FORWARD_WINDOWS, _forward_returns
-from diagnose_sell_lag import _build_weekly
 from historical_backtest import WARMUP_CALENDAR_DAYS
 from sop_decision import evaluate_timeframe
-from stock_core import STOCK_NAME_MAP, get_stock_data, run_all_indicators, unique_watchlist
+from stock_core import STOCK_NAME_MAP, build_weekly, get_stock_data, run_all_indicators, unique_watchlist
 
 BACKTEST_MONTHS_DEFAULT = 24
 
@@ -97,7 +96,7 @@ def analyze_one(name: str, code: str, market: str, api_token: str, backtest_mont
         daily_events.append({f"fwd_ret_{n}d": fwd[n] for n in FORWARD_WINDOWS})
 
     # --- B) 週KD金叉+站穩週5MA/週35MA(向上) ---
-    week_full = _build_weekly(df_day)
+    week_full = build_weekly(df_day)
     week_full = run_all_indicators(week_full, "週")
     week_full = _calc_kd(week_full)
     week_full["date"] = week_full["date"].astype(str)

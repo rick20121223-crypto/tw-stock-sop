@@ -8,7 +8,7 @@ import sys
 from datetime import date
 import pandas as pd
 
-from stock_core import get_stock_data, get_intraday_data, run_all_indicators
+from stock_core import build_weekly, get_stock_data, get_intraday_data, run_all_indicators
 from sop_decision import evaluate_timeframe, combine_timeframes
 
 
@@ -37,25 +37,9 @@ def full_check(stock_id: str, market: str, api_token: str, fugle_api_key: str,
     dataframes["日"] = df_day
 
     # --- 週線（用日線 resample，不額外呼叫API）---
-    week_src = df_day.copy()
-    week_src["date"] = pd.to_datetime(week_src["date"])
-    df_week = (
-        week_src.set_index("date")
-        .resample("W")
-        .agg({"open": "first", "max": "max", "min": "min", "close": "last", "volume": "sum"})
-        .dropna(subset=["close"])
-        .reset_index()
-    )
-    # 如果現在是週一~週四執行，日線最新一筆會落在「本週還沒收完」的
-    # 週K裡，resample出來的最後一根週K其實只有1~4天的資料，拿它當「最新
-    # 一週」判讀長期SOP會失真（把還沒走完的一週當成完整一週）。只有日線
-    # 最後一筆交易日已經到週五（週一=0...週五=4）才視為這週收完，保留
-    # 最後一根週K；否則捨棄，改用上一根「已經收完」的週K當最新一週。
-    if not df_week.empty and week_src["date"].iloc[-1].weekday() < 4:
-        df_week = df_week.iloc[:-1]
-    if market == "INDEX":
-        # INDEX 的 volume 全是 NaN，resample後sum會變成0，容易誤導OBV，這裡改回NaN避免假訊號
-        df_week["volume"] = pd.NA
+    # 未收完週K的捨棄規則、INDEX成交量改回NaN的理由，都在 build_weekly()
+    # 的 docstring；這裡不再各自複製一份（原本全repo有五份一樣的程式碼）。
+    df_week = build_weekly(df_day)
     df_week = run_all_indicators(df_week, "週")
     verdicts["週"] = evaluate_timeframe(df_week, "週")
     dataframes["週"] = df_week

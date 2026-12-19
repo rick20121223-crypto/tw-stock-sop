@@ -14,8 +14,12 @@ data/signal_log.csv「已經真的跑過、記錄下來」的訊號，歷史長�
 雷老闆YT／Jason提及這幾個動態輪替名單是最近才存在的概念，沒辦法往回
 推；回測清單用現在的核心持股最貼近使用者實際關心的股票。
 
-只回測「長期(週+日)」：短期(60分/5分)需要分K歷史資料，免費Fugle方案
-通常拿不到夠久的歷史，技術上拿不到資料，不在這支腳本範圍內。
+只回測「長期(週+日)」：短期(60分/5分)要另外接分K歷史，不在這支腳本範圍。
+⚠️ 原本這裡寫的理由是「免費Fugle方案通常拿不到夠久的歷史」，那是**錯的**
+——probe_fugle_intraday_depth.py 實測 60分約350天、5分約300天都還沒碰到
+資料上限（單次請求 from~to 必須<365天是API硬限制，跟資料保留多久是兩回
+事）。四週期回放改由獨立的回測模式處理，資料來自 data/intraday_60|5/
+封存檔（見 intraday_archive.py、backfill_intraday_archive.py）。
 
 效能設計：每檔股票的日線指標只計算「一次」（在完整歷史上），之後每個
 歷史日期只是把算好的序列切到那個日期為止，再丟進evaluate_timeframe()，
@@ -24,7 +28,8 @@ data/signal_log.csv「已經真的跑過、記錄下來」的訊號，歷史長�
 等同於「真的只用那天為止的資料去算」，兩者數學上完全一致，但效能差了
 上百倍（不用對每個歷史日各打一次API/各算一次指標）。週線則是每個as-of
 日期都重新resample＋算指標，因為「這一週收完了沒」這件事本身就跟as-of
-日期有關（見multi_timeframe_check.py同款的不完整週K保護邏輯）。
+日期有關（不完整週K的保護邏輯見stock_core.build_weekly()，全repo共用
+同一份）。
 
 唯一例外：W底/M頭/三角收斂型態偵測用了rolling(center=True)，技術上涉及
 「往後看」，歷史回放時有一點點資料洩漏，但sop_decision.py裡明文規定這
@@ -50,7 +55,7 @@ import pandas as pd
 
 from backtest_signal_log import FORWARD_WINDOWS, _forward_returns, summarize
 from sop_decision import classify_final, combine_timeframes, evaluate_timeframe
-from stock_core import STOCK_NAME_MAP, get_stock_data, run_all_indicators, unique_watchlist
+from stock_core import STOCK_NAME_MAP, build_weekly, get_stock_data, run_all_indicators, unique_watchlist
 
 OUTPUT_FILE = Path(__file__).parent / "data" / "historical_backtest.csv"
 
@@ -61,24 +66,6 @@ BACKTEST_MONTHS_DEFAULT = 6
 WARMUP_CALENDAR_DAYS = 420
 
 
-def _build_weekly(df_day: pd.DataFrame) -> pd.DataFrame:
-    """跟multi_timeframe_check.full_check()同一套週線resample+不完整週K
-    保護邏輯，這裡重新實作一份是因為full_check()的介面綁死了「抓到
-    today」，沒辦法餵「已經截好的歷史日線」進去。"""
-    week_src = df_day.copy()
-    week_src["date"] = pd.to_datetime(week_src["date"])
-    df_week = (
-        week_src.set_index("date")
-        .resample("W")
-        .agg({"open": "first", "max": "max", "min": "min", "close": "last", "volume": "sum"})
-        .dropna(subset=["close"])
-        .reset_index()
-    )
-    if not df_week.empty and week_src["date"].iloc[-1].weekday() < 4:
-        df_week = df_week.iloc[:-1]
-    return df_week
-
-
 def _evaluate_as_of(df_day_full: pd.DataFrame, as_of_date: str) -> str:
     """把已經算好日線指標的完整df_day_full截到as_of_date為止，重建對應的
     週線，跑長期(週+日)判讀，回傳分類後的結論桶（加碼/買進/觀望/賣出
@@ -86,7 +73,7 @@ def _evaluate_as_of(df_day_full: pd.DataFrame, as_of_date: str) -> str:
     day_slice = df_day_full[df_day_full["date"] <= as_of_date]
     if day_slice.empty:
         return None
-    week_slice = _build_weekly(day_slice)
+    week_slice = build_weekly(day_slice)
     if week_slice.empty:
         return None
     week_slice = run_all_indicators(week_slice, "週")

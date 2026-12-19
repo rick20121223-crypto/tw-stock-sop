@@ -21,9 +21,9 @@ from datetime import date, timedelta
 
 import pandas as pd
 
-from historical_backtest import BACKTEST_MONTHS_DEFAULT, WARMUP_CALENDAR_DAYS, _build_weekly
+from historical_backtest import BACKTEST_MONTHS_DEFAULT, WARMUP_CALENDAR_DAYS
 from sop_decision import classify_final, combine_timeframes, evaluate_timeframe
-from stock_core import STOCK_NAME_MAP, get_stock_data, run_all_indicators, unique_watchlist
+from stock_core import STOCK_NAME_MAP, build_weekly, get_stock_data, run_all_indicators, unique_watchlist
 
 # 判讀理由裡的關鍵字片段 -> 人看得懂的分層名稱。順序無所謂，比對用「文字
 # 是否包含這個片段」，不是精確比對整句（sop_decision.py的文字會帶變數，
@@ -54,7 +54,7 @@ def _evaluate_detail(df_day_full: pd.DataFrame, as_of_date: str):
     day_slice = df_day_full[df_day_full["date"] <= as_of_date]
     if day_slice.empty:
         return None, None, None
-    week_slice = _build_weekly(day_slice)
+    week_slice = build_weekly(day_slice)
     if week_slice.empty:
         return None, None, None
     week_slice = run_all_indicators(week_slice, "週")

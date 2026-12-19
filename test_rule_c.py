@@ -23,10 +23,10 @@ from datetime import date, timedelta
 import pandas as pd
 
 from backtest_signal_log import FORWARD_WINDOWS, _forward_returns
-from diagnose_sell_lag import _build_weekly, _matched_markers
+from diagnose_sell_lag import _matched_markers
 from historical_backtest import WARMUP_CALENDAR_DAYS
 from sop_decision import Verdict, classify_final, combine_timeframes, evaluate_timeframe
-from stock_core import STOCK_NAME_MAP, get_stock_data, run_all_indicators, unique_watchlist
+from stock_core import STOCK_NAME_MAP, build_weekly, get_stock_data, run_all_indicators, unique_watchlist
 
 BACKTEST_MONTHS_DEFAULT = 24
 KEY_MA_MARKER = "生死線下彎(均線)"
@@ -50,7 +50,7 @@ def _evaluate_rule_c(df_day_full: pd.DataFrame, as_of_date: str):
     day_slice = df_day_full[df_day_full["date"] <= as_of_date]
     if day_slice.empty:
         return None
-    week_slice = _build_weekly(day_slice)
+    week_slice = build_weekly(day_slice)
     if week_slice.empty:
         return None
     week_slice = run_all_indicators(week_slice, "週")

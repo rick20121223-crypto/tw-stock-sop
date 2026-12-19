@@ -23,13 +23,11 @@
 用法（在專案資料夾內執行，需要能連上FinMind；沒有token也可以跑）：
     python3 test_2609_long_term_short_sync.py
 """
-import pandas as pd
-
 from sop_decision import RULES, Verdict, classify_final, combine_timeframes, evaluate_timeframe
 
 
 def _load_2609_day_week_verdicts():
-    from stock_core import get_stock_data, run_all_indicators
+    from stock_core import build_weekly, get_stock_data, run_all_indicators
 
     df_day = get_stock_data("2609", "TW", "2024-01-01", "2026-10-20", "")
     df_day = df_day[df_day["date"] <= "2026-10-19"].reset_index(drop=True)
@@ -38,15 +36,7 @@ def _load_2609_day_week_verdicts():
     df_day = run_all_indicators(df_day, "日")
     v_day = evaluate_timeframe(df_day, "日")
 
-    week_src = df_day.copy()
-    week_src["date"] = pd.to_datetime(week_src["date"])
-    df_week = (
-        week_src.set_index("date").resample("W")
-        .agg({"open": "first", "max": "max", "min": "min", "close": "last", "volume": "sum"})
-        .dropna(subset=["close"]).reset_index()
-    )
-    if not df_week.empty and week_src["date"].iloc[-1].weekday() < 4:
-        df_week = df_week.iloc[:-1]
+    df_week = build_weekly(df_day)
     df_week = run_all_indicators(df_week, "週")
     v_week = evaluate_timeframe(df_week, "週")
     return v_day, v_week

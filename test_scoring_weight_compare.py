@@ -25,22 +25,9 @@ import sys
 import pandas as pd
 
 from sop_decision import RULES, evaluate_timeframe
-from stock_core import get_intraday_data, get_stock_data, run_all_indicators, unique_watchlist
+from stock_core import build_weekly, get_intraday_data, get_stock_data, run_all_indicators, unique_watchlist
 
 RECENT_DAYS_DEFAULT = 15
-
-
-def _week_df(df_day: pd.DataFrame) -> pd.DataFrame:
-    week_src = df_day.copy()
-    week_src["date"] = pd.to_datetime(week_src["date"])
-    df_week = (
-        week_src.set_index("date").resample("W")
-        .agg({"open": "first", "max": "max", "min": "min", "close": "last", "volume": "sum"})
-        .dropna(subset=["close"]).reset_index()
-    )
-    if not df_week.empty and week_src["date"].iloc[-1].weekday() < 4:
-        df_week = df_week.iloc[:-1]
-    return df_week
 
 
 def _evaluate_both_modes(df_i: pd.DataFrame, tf: str) -> tuple:
@@ -68,7 +55,7 @@ def _compare_one(name: str, code: str, market: str, recent_days: int) -> list:
         df_day = df_full[df_full["date"] <= cutoff].reset_index(drop=True)
         df_day_i = run_all_indicators(df_day.copy(), "日")
         v_day_legacy, v_day_weighted = _evaluate_both_modes(df_day_i, "日")
-        df_week = run_all_indicators(_week_df(df_day_i), "週")
+        df_week = run_all_indicators(build_weekly(df_day_i), "週")
         v_week_legacy, v_week_weighted = _evaluate_both_modes(df_week, "週")
 
         rows.append({
@@ -96,7 +83,7 @@ def _compare_one_live_with_intraday(name: str, code: str, market: str, fugle_api
 
     df_day = run_all_indicators(df_full.copy(), "日")
     v_day_legacy, v_day_weighted = _evaluate_both_modes(df_day, "日")
-    df_week = run_all_indicators(_week_df(df_day), "週")
+    df_week = run_all_indicators(build_weekly(df_day), "週")
     v_week_legacy, v_week_weighted = _evaluate_both_modes(df_week, "週")
 
     result = {

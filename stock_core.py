@@ -223,6 +223,54 @@ def get_stock_data(code: str, market: str, start_date: str, end_date: str, token
 
 
 # ------------------------------------------------------------------
+# 1-0b. 日線 -> 週線（不額外呼叫API，直接 resample 已經抓回來的日線）
+# ------------------------------------------------------------------
+def build_weekly(df_day: pd.DataFrame) -> pd.DataFrame:
+    """把日線 resample 成週線，並丟掉「還沒收完」的那根週K。
+
+    唯一的一份實作：原本有五份一模一樣的複製（multi_timeframe_check.
+    full_check()、historical_backtest._build_weekly()，加上
+    test_combine_weighting_compare / test_scoring_weight_compare /
+    test_2609_long_term_short_sync 三支腳本各自又抄一份），另外還有八個
+    檔案是從 historical_backtest 或 diagnose_sell_lag 轉手 import 那個
+    私有函式。historical_backtest 的 docstring 當初還特別說明「這裡重新
+    實作一份是因為 full_check() 的介面綁死了抓到 today」——那個理由在
+    full_check 支援 as_of_date 之後就不成立了。複製品只要有人改一份就會
+    悄悄分岔，所以收斂到這裡。
+
+    為什麼要丟掉最後一根：如果現在是週一~週四，日線最新一筆會落在「本週
+    還沒收完」的週K裡，resample 出來的最後一根其實只有1~4天的資料，拿它
+    當「最新一週」判讀長期SOP會失真（把還沒走完的一週當成完整一週）。
+    只有日線最後一筆交易日已經到週五（週一=0...週五=4）才視為這週收完、
+    保留最後一根；否則捨棄，改用上一根「已經收完」的週K當最新一週。
+
+    成交量：日線 volume 整欄都是 NaN 時（get_stock_data() 對 market=
+    "INDEX" 就是這樣填的），resample 的 sum 會把 NaN 加成 0，容易讓
+    calc_obv() 以為「有量但量是0」而產生假訊號，這裡改回 NaN。刻意用
+    「volume 整欄是不是都 NaN」判斷、不要求呼叫端把 market 一路傳進來：
+    兩者對 INDEX 等價，而 calc_obv() 本來就是用同一個判斷。
+    """
+    if df_day.empty:
+        return df_day.copy()
+
+    week_src = df_day.copy()
+    week_src["date"] = pd.to_datetime(week_src["date"])
+    volume_is_meaningless = "volume" not in week_src.columns or week_src["volume"].isna().all()
+    df_week = (
+        week_src.set_index("date")
+        .resample("W")
+        .agg({"open": "first", "max": "max", "min": "min", "close": "last", "volume": "sum"})
+        .dropna(subset=["close"])
+        .reset_index()
+    )
+    if not df_week.empty and week_src["date"].iloc[-1].weekday() < 4:
+        df_week = df_week.iloc[:-1]
+    if volume_is_meaningless:
+        df_week["volume"] = pd.NA
+    return df_week
+
+
+# ------------------------------------------------------------------
 # 1-1. 抓取分K資料（富果 Fugle 行情 API，60分線/5分線）
 # ------------------------------------------------------------------
 # 依週期需要的均線長度（60分要算MA240、5分要算MA300）反推最少要回溯幾天，

@@ -25,9 +25,8 @@ from datetime import date, timedelta
 import pandas as pd
 
 from backtest_signal_log import FORWARD_WINDOWS, _forward_returns
-from diagnose_sell_lag import _build_weekly
 from historical_backtest import WARMUP_CALENDAR_DAYS
-from stock_core import STOCK_NAME_MAP, get_stock_data, run_all_indicators, unique_watchlist
+from stock_core import STOCK_NAME_MAP, build_weekly, get_stock_data, run_all_indicators, unique_watchlist
 
 BACKTEST_MONTHS_DEFAULT = 48
 LOOKBACK_WEEKS = 3
@@ -65,7 +64,7 @@ def analyze_one(name: str, code: str, market: str, api_token: str, backtest_mont
     df_day["_reclaim_5_10"] = (df_day["close"] >= df_day["MA5"]) & (df_day["close"] >= df_day["MA10"])
     df_day["_macd_turnup"] = _detect_macd_turnup(df_day)
 
-    week_full = _build_weekly(df_day)
+    week_full = build_weekly(df_day)
     week_full = run_all_indicators(week_full, "週")
     if "MA35" not in week_full.columns or "DIF" not in week_full.columns:
         return {"name": name, "code": code, "error": "缺少週MA35或週DIF欄位"}
