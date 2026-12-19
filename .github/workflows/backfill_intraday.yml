@@ -1,0 +1,52 @@
+name: 一次性回填分K封存檔
+
+# 刻意只有手動觸發、沒有 schedule：這是補歷史深度用的，不是每天要跑的事
+# （每天的累積由 notify.yml 順手做掉）。排程斷掉幾天之後也可以拿它來補洞，
+# 寫檔是冪等的（intraday_archive.flush() 對已存在的交易日直接跳過）。
+on:
+  workflow_dispatch:
+    inputs:
+      lookback_60min:
+        description: "60分線回溯天數（Fugle 單次請求上限 <365 天）"
+        required: false
+        default: "350"
+      lookback_5min:
+        description: "5分線回溯天數（Fugle 單次請求上限 <365 天）"
+        required: false
+        default: "300"
+
+permissions:
+  contents: write   # 要把回填的分K封存檔 commit 回 repo
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: 回填 60分/5分 分K封存檔
+        env:
+          FUGLE_API_KEY: ${{ secrets.FUGLE_API_KEY }}
+        run: |
+          python backfill_intraday_archive.py \
+            "${{ github.event.inputs.lookback_60min }}" \
+            "${{ github.event.inputs.lookback_5min }}"
+
+      - name: 把回填的分K封存檔 commit 回 repo
+        run: |
+          git config user.name "sop-notify-bot"
+          git config user.email "actions@github.com"
+          # 跟 notify.yml 同款防呆：目錄不存在時 git add 會報錯擋掉整個 commit
+          mkdir -p data/intraday_60 data/intraday_5
+          git add data/intraday_60/ data/intraday_5/
+          git diff --cached --quiet || git commit -m "回填 60分/5分 分K封存檔歷史深度（手動觸發）"
+          git push
