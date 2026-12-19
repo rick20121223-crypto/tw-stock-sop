@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from dataclasses import dataclass
 
 from position_sizing import calc_position_size, prioritize_candidates
@@ -118,6 +119,51 @@ class TestCalcPositionSize(unittest.TestCase):
         # cash: floor(50000/100) = 500股，不足一張(1000股)
         self.assertFalse(result.approved)
         self.assertEqual(result.binding_constraint, "lot_size")
+        self.assertEqual(result.shares, 0)
+
+
+class TestExistingPositionValue(unittest.TestCase):
+    """單檔部位上限要扣掉已持有市值——管的是「加完之後的總部位」。
+
+    2026-12-19 回測實測踩到的洞：原本這個函式只檢查「這一筆」，同一檔連續
+    加碼19次疊到230萬（帳戶100萬）。預設 0.0 代表開新倉，行為不變。
+    """
+
+    def _account(self, **kwargs):
+        defaults = dict(max_loss_pct=1.0, max_position_pct=0.10, max_holdings_count=8)
+        defaults.update(kwargs)
+        return SimpleNamespace(**defaults)
+
+    def test_default_zero_behaves_like_a_new_position(self):
+        result = calc_position_size(
+            equity=1_000_000.0, entry_price=100.0, stop_loss=90.0,
+            cash_available=1_000_000.0, current_holdings_count=0,
+            account=self._account())
+        self.assertEqual(result.shares, 1000)   # 10% / 100元 = 1000股
+
+    def test_existing_value_is_deducted_from_the_cap(self):
+        result = calc_position_size(
+            equity=1_000_000.0, entry_price=100.0, stop_loss=90.0,
+            cash_available=1_000_000.0, current_holdings_count=0,
+            account=self._account(), existing_position_value=80_000.0)
+        self.assertEqual(result.shares, 200, "上限10萬扣掉已持有8萬，只剩200股空間")
+        self.assertEqual(result.binding_constraint, "position_cap")
+
+    def test_cap_already_full_is_refused(self):
+        result = calc_position_size(
+            equity=1_000_000.0, entry_price=100.0, stop_loss=90.0,
+            cash_available=1_000_000.0, current_holdings_count=0,
+            account=self._account(), existing_position_value=100_000.0)
+        self.assertFalse(result.approved)
+        self.assertEqual(result.binding_constraint, "position_cap")
+
+    def test_cap_overshot_is_refused_not_negative_shares(self):
+        """已持有市值超過上限（股價漲上去就會這樣）不該算出負股數。"""
+        result = calc_position_size(
+            equity=1_000_000.0, entry_price=100.0, stop_loss=90.0,
+            cash_available=1_000_000.0, current_holdings_count=0,
+            account=self._account(), existing_position_value=150_000.0)
+        self.assertFalse(result.approved)
         self.assertEqual(result.shares, 0)
 
 

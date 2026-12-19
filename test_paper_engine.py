@@ -144,13 +144,42 @@ def test_holdings_count_cap_is_consumed_across_same_day_candidates():
 
 
 def test_add_on_signal_is_not_blocked_by_the_holdings_cap():
-    """加碼是往既有部位加，不會多占一個空位——持股檔數已滿時仍應放行。"""
-    positions = [Position(account_id="bt", code=str(2330 + i), shares=1000, avg_cost=90.0)
+    """加碼是往既有部位加，不會多占一個空位——持股檔數已滿時仍應放行。
+    （持股刻意只有200股=2萬，單檔上限10萬還有空間，才測得到「檔數」這項）"""
+    positions = [Position(account_id="bt", code=str(2330 + i), shares=200, avg_cost=90.0)
                  for i in range(2)]
     plan = pe.plan_orders(date(2026, 12, 18), _account(max_holdings_count=2),
                            equity=1_000_000.0, cash=1_000_000.0, positions=positions,
                            signals=[_signal(code="2330", signal="加碼")])
     assert len(plan.orders) == 1, "檔數已滿但這是加碼，不該被擋"
+
+
+def test_add_on_is_capped_by_the_total_position_not_the_single_order():
+    """單檔部位上限管的是「加完之後的總部位」。
+
+    這是 2026-12-19 第一次真的跑回測時抓到的 bug：2303 被加碼19次、累計買進
+    230萬，而帳戶只有100萬——因為上限只檢查「這一筆」。沒有這個測試的話，
+    回測會在多頭行情裡因為過度集中而長出一條漂亮但假的淨值曲線。
+    """
+    account = _account()              # 單檔上限 10% -> 100,000 元
+    # 已持有 800股 x 100元 = 80,000 -> 還剩 20,000 -> 最多再加 200 股
+    positions = [Position(account_id="bt", code="2330", shares=800, avg_cost=100.0)]
+    plan = pe.plan_orders(date(2026, 12, 18), account, equity=1_000_000.0,
+                           cash=1_000_000.0, positions=positions,
+                           signals=[_signal(code="2330", signal="加碼")])
+    assert len(plan.orders) == 1
+    assert plan.orders[0].requested_shares == 200, (
+        f"加完之後不該超過單檔上限，實際又買了 {plan.orders[0].requested_shares} 股")
+
+
+def test_add_on_is_refused_once_the_position_cap_is_full():
+    account = _account()
+    positions = [Position(account_id="bt", code="2330", shares=1000, avg_cost=100.0)]
+    plan = pe.plan_orders(date(2026, 12, 18), account, equity=1_000_000.0,
+                           cash=1_000_000.0, positions=positions,
+                           signals=[_signal(code="2330", signal="加碼")])
+    assert plan.orders == []
+    assert plan.skipped[0]["binding_constraint"] == "position_cap"
 
 
 def test_priority_order_follows_trading_rules_yaml():

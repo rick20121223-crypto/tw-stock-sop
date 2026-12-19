@@ -172,6 +172,10 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
             # 傳 0 就是「這筆不檢查檔數」。
             current_holdings_count=0 if is_add else holdings_count,
             account=account, lot_mode=lot_mode,
+            # 單檔部位上限要扣掉已持有市值，管的是「加完之後的總部位」。
+            # 不傳這個的話同一檔連續加碼可以疊到遠超過上限（2026-12-19
+            # 回測實測：2303 加碼19次、累計230萬，帳戶只有100萬）。
+            existing_position_value=(held[row.code].shares * row.close) if is_add else 0.0,
         )
         if not sized.approved:
             result.skipped.append({

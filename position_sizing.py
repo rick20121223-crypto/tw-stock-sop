@@ -8,6 +8,11 @@
 限制：`shares_by_cash`沒有預先扣掉手續費（只用`cash_available / entry_price`
 粗算），實際下單金額會比這裡算出的再多一點點手續費，這是已知的簡化。
 
+加碼：單檔部位上限管的是「加完之後的總部位」，所以呼叫端加碼時要傳
+`existing_position_value`（目前已持有部位的市值）。不傳的話同一檔連續加碼
+可以疊到遠超過上限——這不是假設性的問題，2026-12-19 的回測實測就踩到了
+（詳見`calc_position_size`的docstring）。
+
 整張/零股處理（見paper_trading.yaml的lot_handling.mode）：三個限制取最小值
 算出的股數，不保證是1000的倍數。`lot_mode="odd_lot"`（預設）維持原始股數
 不作處理，用零股成交湊到那個股數；`lot_mode="skip"`則往下捨去到最近的
@@ -40,11 +45,24 @@ class PositionSizeResult:
 
 def calc_position_size(equity: float, entry_price: float, stop_loss: Optional[float],
                         cash_available: float, current_holdings_count: int,
-                        account, lot_mode: str = "odd_lot") -> PositionSizeResult:
+                        account, lot_mode: str = "odd_lot",
+                        existing_position_value: float = 0.0) -> PositionSizeResult:
     """account需要有`max_loss_pct`/`max_position_pct`/`max_holdings_count`
-    三個屬性（即`ledger_store.Account`）。假設這是「開新倉」的試算（不是
-    對既有持股加碼）——加碼情境的持股檔數上限判斷不適用，由呼叫端自行
-    跳過這個函式或另外處理。
+    三個屬性（即`ledger_store.Account`）。
+
+    existing_position_value：這檔**目前已持有部位的市值**，加碼時要傳。
+    單檔部位上限管的是「加完之後的總部位」，不是「這一筆」——不扣掉已持有
+    的部分，同一檔連續加碼好幾次就可以疊到遠超過上限。
+    （2026-12-19 實測：回測裡 2303 被加碼19次、累計買進230萬，帳戶只有
+    100萬。原本這個函式的 docstring 只說「加碼情境的持股檔數上限判斷不
+    適用，由呼叫端自行處理」，呼叫端照辦了檔數那半、卻漏掉部位上限這半
+    ——所以改成讓這個函式自己認得加碼，不要把半套規則留給呼叫端。）
+    預設 0.0＝開新倉，行為跟加這個參數之前完全相同。
+    已持有市值已經吃滿上限時，回傳shares=0、binding_constraint=
+    "position_cap"（不是錯誤，就是「這檔不能再加了」）。
+
+    持股檔數上限只對「開新倉」有意義（加碼不會多占一個空位），加碼情境
+    請由呼叫端傳`current_holdings_count=0`跳過那項檢查。
 
     lot_mode："odd_lot"（預設）=維持原始股數、用零股成交；"skip"=捨去到
     最近的1000倍數，捨去後為0就整筆核准失敗（見模組docstring）。"""
@@ -61,9 +79,13 @@ def calc_position_size(equity: float, entry_price: float, stop_loss: Optional[fl
         )
 
     risk_per_share = entry_price - stop_loss
+    # 單檔部位上限扣掉已持有市值＝這筆還能加多少（開新倉時
+    # existing_position_value=0，等同沒有這層扣除）。已經吃滿時是負數，
+    # math.floor 後會是負的，下面 final_shares <= 0 的分支會擋掉。
+    position_cap_headroom = equity * account.max_position_pct - existing_position_value
     candidates: Dict[str, int] = {
         "risk": math.floor(equity * account.max_loss_pct / risk_per_share),
-        "position_cap": math.floor(equity * account.max_position_pct / entry_price),
+        "position_cap": math.floor(position_cap_headroom / entry_price),
         "cash": math.floor(cash_available / entry_price),
     }
     binding_constraint = min(candidates, key=candidates.get)
