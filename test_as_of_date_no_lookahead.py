@@ -254,6 +254,47 @@ def test_pattern_detection_is_immune_to_future_bars(archive, monkeypatch):
     assert _pattern_mentions(after) == mentions
 
 
+def test_precomputed_frames_then_slice_equals_fetching_only_up_to_as_of(archive, monkeypatch):
+    """回測的快路徑必須跟 full_check 這條參考路徑算出**完全一樣**的結果。
+
+    回測不能逐 as_of 重算指標（實測 run_all_indicators 在5分 11016 列上要
+    436ms，47檔 x 180個as_of 要跑113分鐘），所以改成「每檔 load_frames 一次、
+    逐日 evaluate_as_of」。那個做法的正當性全押在一個論證上：
+    run_all_indicators 裡每個指標都只看過去（rolling/ewm/cumsum/shift），
+    在完整序列上算一次再切片，等同只用那天為止的資料去算。
+
+    這個測試就是把那個論證換成證據。它要是紅了，代表回測的每一個數字都不能
+    信——而且是**不會有任何症狀**的那種錯，只會得到一份看起來很棒的報告。
+
+    用 _zigzag 資料是為了讓平台/型態偵測真的被觸發（見模組開頭護欄②），
+    不然只測到一堆單調均線。
+    """
+    all_days_60 = _trading_days("2026-12-23", 70)
+    all_days_5 = _trading_days("2026-12-23", 15)
+    archive(all_days_60, all_days_5)
+
+    full = _zigzag("2026-12-23", 420)
+    monkeypatch.setattr(mtc, "get_stock_data", lambda *a, **k: full.copy())
+
+    # 快路徑：指標在「到回測結束日為止」的完整序列上算一次，之後只切片
+    frames, overrides = mtc.load_frames(CODE, "TW", "token", "", "2024-01-01",
+                                         as_of_date="2026-12-23")
+
+    for as_of in ("2026-12-16", "2026-12-18", "2026-12-21"):
+        fast = copy.deepcopy(mtc.evaluate_as_of(frames, as_of, "TW", overrides))
+        reference = _run(monkeypatch, full, as_of=as_of)
+        _assert_same(reference, fast, f"as_of={as_of} 的快路徑 vs 參考路徑")
+        assert fast["週期資料狀態"]["5分"]["納入判讀"], "前提沒成立：這幾天應該四週期都齊"
+
+    # 護欄：三個 as_of 算出來的結果不可以完全一樣，否則「兩條路徑相等」這件事
+    # 是在一個不會變的東西上比對，等於沒比。
+    snapshots = [str(copy.deepcopy(mtc.evaluate_as_of(frames, d, "TW", overrides)))
+                 for d in ("2026-12-16", "2026-12-18", "2026-12-21")]
+    assert len(set(snapshots)) > 1, (
+        "三個 as_of 的結果一模一樣，這組 fixture 比不出東西——"
+        "_zigzag 的震盪週期要調成在這幾天之間真的有變化")
+
+
 def test_bars_as_of_never_includes_later_trading_days(archive):
     """封存檔切片這一層單獨驗一次：as_of 當天要含進來，之後的一根都不行。"""
     days = _trading_days(AS_OF, 10)
