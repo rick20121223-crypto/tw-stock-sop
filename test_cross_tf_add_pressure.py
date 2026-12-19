@@ -51,12 +51,12 @@ class TestYamlConfig:
         TestDailyLadder），scan_ladder 四個 rung 現在全部 resolved。這個測試
         改守剩下的兩題——它們才是現在「老師沒講」的部分。"""
         cfg = _cfg()
-        # 2026-12-13（第二批）：scan_own_timeframe_pending 已由老師答掉
-        # （5分要掃自己週期，見 TestMin5OwnTimeframe），只剩掃到週線這題。
-        for key in ("scan_intraday_to_weekly_pending",):
-            assert cfg[key]["status"] == "pending", f"{key} 還沒問到答案"
-            assert cfg[key]["value"] is None, f"{key} 不准自己填一個看起來合理的值"
-            assert cfg[key]["todo"], "pending 必須帶 todo 說明要問老師什麼"
+        # 2026-12-19：overhead_ma_pressure 這一區的兩題**都已經問到答案**
+        # （5分要掃自己週期／盤中原則上不掃到週線），所以這裡沒有 pending 可守了。
+        # 反過來守「結案的不准被清空回 null」——那等於悄悄把老師的答案丟掉。
+        for key in ("scan_own_timeframe_pending", "scan_intraday_to_weekly_pending"):
+            assert cfg[key]["status"] == "resolved", f"{key} 已結案"
+            assert cfg[key]["value"] is not None, f"{key} 結案了就不該是 null"
 
     def test_scan_ladder四個rung全部結案(self):
         """5分/60分 由 2026-12-10 的說明結案，日/週 由 2026-12-13 的說明結案。"""
@@ -69,11 +69,10 @@ class TestYamlConfig:
     def test_pending的ladder會進add_position的缺參數清單(self):
         """pending_guard 本來就該把這兩個 entry 算成 add_position 還缺的參數。"""
         missing = sd.collect_pending_entry_params("add_position")
-        for key in ("scan_intraday_to_weekly_pending",):
-            assert any(f"overhead_ma_pressure.{key}" in p for p in missing), \
-                f"pending 的 {key} 應該被 collect_pending_entry_params 掃到，實際：{missing}"
-        assert not any("scan_own_timeframe_pending" in p for p in missing), \
-            "scan_own_timeframe_pending 已結案，不該還在缺漏清單裡"
+        # 2026-12-19：這一區兩題都結案了，都不該再出現在缺漏清單裡。
+        for key in ("scan_own_timeframe_pending", "scan_intraday_to_weekly_pending"):
+            assert not any(key in p for p in missing), \
+                f"{key} 已結案，不該還在缺漏清單裡，實際：{missing}"
 
 
 def _make_df(tf: str, drift: float, n: int = 400) -> pd.DataFrame:
@@ -482,13 +481,6 @@ class TestMin5OwnTimeframe:
     def test_自己週期的pending已結案(self):
         assert _cfg()["scan_own_timeframe_pending"]["status"] == "resolved"
 
-    def test_掃到週線那題仍未結案(self):
-        """老師這次講的鏈條是 5分→30分→60分→日線，**沒有提到週線**。
-        不可以把「一路往上掃」讀成包含週線——那是推論不是他的話。"""
-        entry = _cfg()["scan_intraday_to_weekly_pending"]
-        assert entry["status"] == "pending"
-        assert entry["value"] is None
-
     def test_五分進場會掃到自己週期的壓制(self):
         verdicts = {
             "5分": _verdict(pressure=[_hit("5分", "MA20"), _hit("5分", "MA300")]),
@@ -576,3 +568,31 @@ class TestDailyMtmResolved:
         assert cfg["applicable_timeframes"] == ["60分"]
         assert cfg["require_below_zero"] is True, \
             "這正是跟老師條件相反的那個過濾，保留著才看得出差異"
+
+
+class TestIntradayToWeeklyResolved:
+    """2026-12-19：scan_intraday_to_weekly_pending 結案。答案是
+    **原則上不用掃到週線**，盤中進場掃到日線就夠——也就是現行行為是對的，
+    零行為變更。兩個例外是情境式的，不是靜態 ladder 表達得了的東西。"""
+
+    def test_已結案(self):
+        entry = _cfg()["scan_intraday_to_weekly_pending"]
+        assert entry["status"] == "resolved"
+        assert entry["value"]
+
+    def test_盤中ladder維持不含週線(self):
+        ladder = _cfg()["scan_ladder"]
+        for tf in ("5分", "60分"):
+            assert "週" not in ladder[tf]["value"], \
+                f"{tf} 原則上不掃週線，結案確認現行行為正確，不要加進去"
+
+    def test_日線仍在盤中的掃描範圍內(self):
+        """『盤中必掃60分與日線』——最忌諱五分短碰到日線壓力。"""
+        for tf in ("5分", "60分"):
+            assert "日" in _cfg()["scan_ladder"][tf]["value"]
+
+    def test_兩個例外有記下來(self):
+        exceptions = _cfg()["scan_intraday_to_weekly_pending"]["exceptions"]
+        assert len(exceptions) == 2
+        for e in exceptions:
+            assert e["情境"] and e["既有對應"], "例外要寫明情境與 repo 的既有對應"
