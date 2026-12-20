@@ -10,6 +10,20 @@
                             →FIFO配對→已實現損益→放行門檻
 前兩支量的是「訊號有沒有鑑別力」，這支量的是「照這套規則實際操作會怎樣」。
 
+兩種股票池（--universe）：
+    core       stock_core.STOCK_NAME_MAP 的核心持股（預設）。**有存活者偏誤**：
+               這批是現在已經持有、多半已經賺錢的股票，不是當時隨機抽樣的
+               股票池。它能回答「這套判讀在這批股票上做了什麼」，不能回答
+               「這套判讀準不準」。
+    liquidity  回測起日當天的流動性前N名（上市）。中性股票池，用來回答前者
+               回答不了的那個問題。
+               ⚠️ 只取上市：TPEx 的 open API 沒有歷史日期參數，不管給什麼
+               as_of 都只回「呼叫當下」的快照，混進去等於把「現在才紅的
+               上櫃股」放進過去（見 build_liquidity_universe 的 include_tpex）。
+               ⚠️ 股票池是在**起日**決定的、整段不換股。真實操作會定期換股，
+               這裡不模擬——所以它解掉的是「挑股票的存活者偏誤」，沒解掉
+               「池子本身隨時間漂移」。
+
 兩種模式（刻意分開、報告也分開出）：
     long_only   週+日。只需要 FinMind，可回溯數年。
     full_mtf    週+日+60分+5分。分K來自 data/intraday_60|5/ 封存檔，回溯
@@ -40,6 +54,10 @@
   - 減資不在還原範圍內：TaiwanStockDividendResult 只涵蓋除權除息。還原後仍
     存在的單日跳空由 backtest.data_fetch.detect_price_gaps() 抓出來列限制。
   - 賣出減碼＝全部出場、不模擬當沖（見 paper_engine 模組 docstring）。
+  - 合格性只做了流動性門檻。處置股/全額交割股/新股上市未滿N日三項沒做
+    （資料來源還沒接，見 eligibility.py 開頭）。core 清單看不出差別，
+    liquidity 清單下會讓回測買到當時實際上買不到或不該買的股票，方向是
+    讓回測變好看。
   - 現金當天回補：盤後定價成交當天就把賣出價款算回現金，沒有模擬 T+2
     交割。對「同一天賣掉A再買B」的情形會比實際寬鬆。
   - 只對現在的觀察清單回測，有存活者偏誤（跟 historical_backtest.py 同一個
@@ -90,6 +108,9 @@ def _parse_args():
     p = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--mode", choices=MODES, default="full_mtf")
+    p.add_argument("--universe", choices=("core", "liquidity"), default="core",
+                    help="core=核心持股(有存活者偏誤)；liquidity=回測起日的流動性前N名(中性)")
+    p.add_argument("--universe-top-n", type=int, default=100)
     p.add_argument("--start", default=None, help="回測起日（預設：資料允許的最早一天）")
     p.add_argument("--end", default=None, help="回測迄日（預設：資料最後一天）")
     p.add_argument("--stop-scenario", default="default",
@@ -248,8 +269,12 @@ def _adj_factor(df_day_slice) -> float:
 
 def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage_pct: float,
         initial_capital: float, signal_price: str = "adjusted",
-        measure_basis_diff: bool = False) -> dict:
-    watchlist = [(n, c, m) for n, c, m in unique_watchlist(STOCK_NAME_MAP) if m == "TW"]
+        measure_basis_diff: bool = False, universe: str = "core",
+        universe_top_n: int = 100) -> dict:
+    watchlist = _build_watchlist(universe, universe_top_n, start)
+    if not watchlist:
+        raise RuntimeError(f"股票池是空的（universe={universe}）——"
+                            "流動性清單可能是因為起日不是交易日、或 TWSE API 當下不可用")
     fetch_start = None
     if start:
         fetch_start = (date.fromisoformat(start) - timedelta(days=WARMUP_CALENDAR_DAYS)).isoformat()
@@ -360,7 +385,7 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
 
         plan = pe.plan_orders(date.fromisoformat(as_of), account, equity, cash,
                                positions, signals,
-                               universe_version=_universe_version(mode))
+                               universe_version=_universe_version(mode, universe))
         for s in plan.skipped:
             key = s["binding_constraint"]
             skipped_counts[key] = skipped_counts.get(key, 0) + 1
@@ -419,17 +444,36 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
         "gate": gate, "equity_curve": equity_curve, "final_equity": final_equity,
         "skipped": skipped_counts, "errors": errors, "data_gaps": data_gaps,
         "codes": len(loaded), "signal_price": signal_price,
-        "comparison": comparison,
+        "comparison": comparison, "universe": universe,
         "basis_same": basis_same, "basis_diff": basis_diff,
         "price_gaps": price_gaps,
     }
 
 
-def _universe_version(mode: str) -> str:
+def _universe_version(mode: str, universe: str) -> str:
     """每筆 Order/Fill 都會記這個字串（見 ledger_store.Order.universe_version），
     之後才分得出某筆成交是哪一版股票池/哪個模式跑出來的。"""
-    tag = TRADING_RULES["stock_pool"]["version_tag"]
-    return f"{tag}|backtest:{mode}"
+    # trading_rules.yaml 的 version_tag 描述的是**線上**那份股票池
+    # （目前是「v1-固定清單-核心持股」）。universe=core 時回測用的就是它，
+    # 帶上去才對得起來；換成 liquidity 時帶著它反而自相矛盾——那筆成交根本
+    # 不是從核心持股清單來的。
+    if universe == "core":
+        tag = TRADING_RULES["stock_pool"]["version_tag"]
+        return f"{tag}|backtest:{mode}"
+    return f"backtest:{mode}|universe:{universe}"
+
+
+def _build_watchlist(universe: str, top_n: int, start: str) -> list:
+    """回傳 [(name, code, market), ...]，market 一律 "TW"。"""
+    if universe == "core":
+        return [(n, c, m) for n, c, m in unique_watchlist(STOCK_NAME_MAP) if m == "TW"]
+
+    from backtest.data_fetch import build_liquidity_universe
+
+    # as_of 釘在回測起日：股票池要用「那一天看得到的成交值」決定，不是用今天的。
+    # include_tpex=False 的理由見那個函式的 docstring（TPEx 沒有歷史快照）。
+    rows = build_liquidity_universe(top_n=top_n, as_of=start, include_tpex=False)
+    return [(name, code, market) for code, market, name in rows]
 
 
 def _avg_trade_value(price_tables, code, as_of):
@@ -443,6 +487,9 @@ def _print_summary(r: dict) -> None:
     print(f"模式 {r['mode']}　停損 {r['stop_scenario']}　滑價 {r['slippage_pct']:.3%}"
           f"　訊號價格 {'還原權息' if r['signal_price'] == 'adjusted' else '未還原'}"
           "（成交損益一律未還原）")
+    print(f"股票池 {r['universe']}"
+          + ("（核心持股，⚠️ 有存活者偏誤）" if r["universe"] == "core"
+             else "（回測起日的流動性前N名，上市，整段不換股）"))
     if r["dates"]:
         print(f"標的 {r['codes']} 檔　交易日 {len(r['dates'])} 天"
               f"（{r['dates'][0]} ~ {r['dates'][-1]}）")
@@ -501,7 +548,8 @@ def _print_summary(r: dict) -> None:
 
 def _write_outputs(r: dict) -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    tag = f"{r['mode']}_{r['stop_scenario']}_slip{r['slippage_pct']}_{r['signal_price']}"
+    tag = (f"{r['mode']}_{r['universe']}_{r['stop_scenario']}"
+           f"_slip{r['slippage_pct']}_{r['signal_price']}")
     if r["fills"]:
         pd.DataFrame([vars(f) for f in r["fills"]]).to_csv(
             OUTPUT_DIR / f"fills_{tag}.csv", index=False, encoding="utf-8")
@@ -530,7 +578,9 @@ if __name__ == "__main__":
             result = run(args.mode, token, args.start, args.end,
                           stop if stop else None, slip, args.initial_capital,
                           signal_price=args.signal_price,
-                          measure_basis_diff=args.measure_price_basis_diff)
+                          measure_basis_diff=args.measure_price_basis_diff,
+                          universe=args.universe,
+                          universe_top_n=args.universe_top_n)
             result["stop_scenario"] = stop or "default"
             _print_summary(result)
             _write_outputs(result)

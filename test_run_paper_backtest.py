@@ -139,6 +139,12 @@ def test_universe_version_records_mode_and_stock_pool_tag():
     哪個模式跑出來的。"""
     from performance import TRADING_RULES
 
-    tag = rpb._universe_version("full_mtf")
-    assert TRADING_RULES["stock_pool"]["version_tag"] in tag
-    assert "full_mtf" in tag
+    core_tag = rpb._universe_version("full_mtf", "core")
+    assert TRADING_RULES["stock_pool"]["version_tag"] in core_tag
+    assert "full_mtf" in core_tag
+
+    # 換成中性股票池時不可以還掛著「核心持股」那個版本標記——那筆成交根本
+    # 不是從核心持股清單來的，事後稽核會被誤導。
+    liq_tag = rpb._universe_version("full_mtf", "liquidity")
+    assert TRADING_RULES["stock_pool"]["version_tag"] not in liq_tag
+    assert "liquidity" in liq_tag

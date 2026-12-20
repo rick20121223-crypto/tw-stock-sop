@@ -256,11 +256,22 @@ def _recent_trading_dates(n: int, as_of: Optional[str] = None) -> List[str]:
 
 
 def build_liquidity_universe(top_n: int = 100, lookback_days: int = 5,
-                              as_of: Optional[str] = None) -> List[Tuple[str, str, str]]:
+                              as_of: Optional[str] = None,
+                              include_tpex: bool = True) -> List[Tuple[str, str, str]]:
     """回傳流動性前top_n名的 [(code, market, name), ...]，market固定"TW"。
     方法：TWSE抓近lookback_days個交易日的成交金額均值；TPEx只有最新一天的
     快照可用，兩邊各自算完後合併排序取前N（混合口徑的限制見模組docstring／
-    報告限制章節）。"""
+    報告限制章節）。
+
+    include_tpex=False：只取上市（TWSE）。**做 point-in-time 股票池時必須
+    關掉上櫃**——TWSE 的 API 吃 trade_date，給 as_of 就真的拿到那天的成交值；
+    但 TPEx 的 open API 沒有歷史日期參數，不管 as_of 傳什麼都只會回「呼叫
+    當下最新一天」的快照。拿今天的上櫃熱門股去組幾個月前的股票池，等於把
+    「現在才紅的股票」放進過去——那是最典型的前視偏誤，而且方向剛好讓回測
+    變好看。回測要用中性股票池來消除存活者偏誤時，不能在股票池本身引入
+    另一種存活者偏誤，所以寧可只做上市、少掉上櫃的涵蓋範圍，也不要混進
+    一份看不出來的污染。
+    """
     candidate_dates = _recent_trading_dates(lookback_days, as_of)
     twse_turnover: Dict[str, float] = {}
     twse_names: Dict[str, str] = {}
@@ -280,8 +291,11 @@ def build_liquidity_universe(top_n: int = 100, lookback_days: int = 5,
         time.sleep(0.3)
     twse_avg = pd.Series({c: turnover_sums[c] / turnover_counts[c] for c in turnover_sums})
 
-    tpex_data = fetch_tpex_latest_turnover()
-    tpex_turnover = pd.Series({c: v[0] for c, v in tpex_data.items()})
+    if include_tpex:
+        tpex_data = fetch_tpex_latest_turnover()
+    else:
+        tpex_data = {}
+    tpex_turnover = pd.Series({c: v[0] for c, v in tpex_data.items()}, dtype=float)
     tpex_names = {c: v[1] for c, v in tpex_data.items()}
 
     names = {**twse_names, **tpex_names}

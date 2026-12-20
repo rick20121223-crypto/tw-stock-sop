@@ -26,6 +26,12 @@
 ② 不模擬當沖。盤後定價交易（目前的成交模式）本來就不可能當天買當天賣，
    所以 `Fill.is_day_trade` 一律 False、證交稅一律不套當沖減半。
 
+⚠️ 合格性只做了流動性這一項。eligibility.is_eligible() 還有處置股/全額交割股/
+新股上市未滿N日三項檢查，但那些要即時查 TWSE 公告，資料來源還沒接
+（eligibility.py 開頭列了待接的官方來源）。自選核心持股清單看不出差別，
+換成流動性前N名的中性股票池時就會咬人——回測可能買了你當時實際上買不到
+（或不該買）的股票，方向是讓回測變好看。這條要寫進報告限制。
+
 ETF 判斷用「代號以 00 開頭」——跟 backtest/data_fetch._is_ordinary_stock_code
 同一個約定（那裡也是用 00 開頭把 ETF/ETN 排除在一般個股之外），只影響
 證交稅率（ETF 0.1% vs 一般股 0.3%）。
@@ -56,6 +62,9 @@ SELL_SIGNALS = ("賣出減碼",)
 
 _STOP_LOSS_MA = RULES["entry_rules"]["trial"]["failure_exit"]["stop_loss_ma"]
 _PRIORITY = TRADING_RULES["priority"]
+# 20日均成交值門檻：低於這個數字不買（買得進去也賣不掉，滑價與衝擊成本都
+# 不是這個回測模型能表達的）。單一來源是 trading_rules.yaml 的 liquidity 區塊。
+_MIN_AVG_TRADE_VALUE = TRADING_RULES["liquidity"]["min_avg_trade_value_20d"]
 
 
 @dataclass
@@ -150,7 +159,22 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
             ))
 
     # --- 買進／加碼
-    buy_rows = [r for r in signals if r.signal in BUY_SIGNALS]
+    # 流動性門檻只擋買進，不擋賣出：已經持有的部位變得沒量時，還是得讓它
+    # 出場（出不掉是 fill_rules 那層的事，不是這裡把它變成不准賣）。
+    buy_rows = []
+    for row in signals:
+        if row.signal not in BUY_SIGNALS:
+            continue
+        if row.avg_trade_value_20d < _MIN_AVG_TRADE_VALUE:
+            result.skipped.append({
+                "code": row.code, "signal": row.signal,
+                "binding_constraint": "liquidity",
+                "reasons": [f"20日均成交值 {row.avg_trade_value_20d:,.0f} 低於門檻 "
+                            f"{_MIN_AVG_TRADE_VALUE:,.0f}"],
+                "priority_rank": None,
+            })
+            continue
+        buy_rows.append(row)
     if not buy_rows:
         return result
 

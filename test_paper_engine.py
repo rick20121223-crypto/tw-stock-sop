@@ -182,6 +182,43 @@ def test_add_on_is_refused_once_the_position_cap_is_full():
     assert plan.skipped[0]["binding_constraint"] == "position_cap"
 
 
+def test_illiquid_buy_is_skipped_with_a_recorded_reason():
+    """20日均成交值低於門檻就不買。自選核心持股看不出差別（都是大型股），
+    換成流動性前N名的中性股票池時這條才會真的擋到東西。"""
+    plan = pe.plan_orders(date(2026, 12, 18), _account(), equity=1_000_000.0,
+                           cash=1_000_000.0, positions=[],
+                           signals=[_signal(turnover=pe._MIN_AVG_TRADE_VALUE - 1)])
+    assert plan.orders == []
+    assert plan.skipped[0]["binding_constraint"] == "liquidity"
+
+
+def test_exactly_at_the_threshold_is_allowed():
+    plan = pe.plan_orders(date(2026, 12, 18), _account(), equity=1_000_000.0,
+                           cash=1_000_000.0, positions=[],
+                           signals=[_signal(turnover=pe._MIN_AVG_TRADE_VALUE)])
+    assert len(plan.orders) == 1
+
+
+def test_illiquid_holding_can_still_be_sold():
+    """流動性門檻只擋買進。已持有的部位變得沒量時還是得讓它出場——出不掉是
+    fill_rules 那層的事，不是在這裡把它變成不准賣。"""
+    positions = [Position(account_id="bt", code="2330", shares=1000, avg_cost=95.0)]
+    plan = pe.plan_orders(date(2026, 12, 18), _account(), equity=1_000_000.0,
+                           cash=0.0, positions=positions,
+                           signals=[_signal(signal="賣出減碼", turnover=0.0)])
+    assert len(plan.orders) == 1 and plan.orders[0].side == "賣"
+
+
+def test_liquidity_threshold_comes_from_trading_rules_yaml():
+    from pathlib import Path as _Path
+
+    import yaml
+
+    rules = yaml.safe_load(
+        (_Path(__file__).parent / "trading_rules.yaml").read_text(encoding="utf-8"))
+    assert pe._MIN_AVG_TRADE_VALUE == rules["liquidity"]["min_avg_trade_value_20d"]
+
+
 def test_priority_order_follows_trading_rules_yaml():
     """排序依據來自 trading_rules.yaml 的 priority，不是程式裡寫死。"""
     signals = [_signal(code="1111", turnover=1e8), _signal(code="2222", turnover=9e9)]
