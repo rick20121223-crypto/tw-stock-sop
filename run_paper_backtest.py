@@ -64,6 +64,7 @@ from multi_timeframe_check import evaluate_as_of, load_frames, timeframe_status
 from performance import (
     COSTS,
     Fill,
+    price_on_or_before,
     check_live_trading_gate,
     compute_max_drawdown_pct,
     compute_positions,
@@ -155,6 +156,38 @@ def _load_raw_daily(codes, api_token, fetch_start, end_date) -> dict:
         if not df.empty:
             out[code] = df
     return out
+
+
+BENCHMARK_CODE = "0050"
+
+
+def _benchmark_prices(api_token, fetch_start, end_date) -> dict:
+    """0050 的 (日期, 收盤價) 序列，含息與純價格各一份。
+
+    含息（總報酬）才是「不選股、就買0050」真正會拿到的報酬——除息日的向下
+    缺口用 fetch_total_return_daily() 補回來（那個函式的 docstring 明寫它只
+    用於這種對照，不是個股訊號用的還原股價）。純價格那份只是給你對照看
+    「其中有多少是配息貢獻的」。
+
+    ⚠️ 這個比較**對策略不利**，而且是刻意的：回測這邊的部位不會收到股利
+    （performance.compute_pending_dividend_cash() 還沒接進引擎），卻要跟
+    一個含息的0050比。放行門檻寧可保守——打不贏一個被高估的對手，不代表
+    真的打不贏；打得贏才有意義。
+    """
+    from backtest.data_fetch import fetch_raw_daily, fetch_total_return_daily
+
+    def _series(df):
+        if df.empty:
+            return []
+        return [(date.fromisoformat(str(d)[:10]), float(c))
+                for d, c in zip(df["date"], df["close"])]
+
+    return {
+        "total_return": _series(fetch_total_return_daily(
+            BENCHMARK_CODE, "TW", fetch_start, end_date, api_token)),
+        "price_only": _series(fetch_raw_daily(
+            BENCHMARK_CODE, "TW", fetch_start, end_date, api_token)),
+    }
 
 
 def _trading_dates(loaded, start, end):
@@ -343,9 +376,42 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
     closed = match_fifo(all_fills)
     stats = compute_stats(closed)
     final_equity = equity_curve[-1][1] if equity_curve else initial_capital
-    gate = check_live_trading_gate(stats, initial_capital,
-                                   portfolio_return=(final_equity / initial_capital - 1),
-                                   benchmark_return=None)
+
+    # 0050 對照：兩邊都用「同一個視窗內，我的錢變成多少」。
+    #
+    # ⚠️ 刻意**不用** performance.compare_to_benchmark()。它的 portfolio_return
+    # 是「已實現損益 / 各筆進場成本的總和」，資金反覆使用時分母會把同一筆錢
+    # 重複計算很多次（本回測84筆交易7個月，實測算出 +5.37%，而同期帳戶報酬率
+    # 是 +61.92%）——它自己的 docstring 就寫了「重疊資金效應未處理，僅供個人
+    # 粗略比較」。拿那個數字去跟 0050 比，週轉率越高越吃虧，門檻等於永遠不會
+    # 過，而且看起來像是策略不好、不像是口徑不對。它那兩個數字的期間也是
+    # 「已平倉交易的首尾」，跟帳戶報酬率的期間對不齊。
+    #
+    # 帳戶報酬率含閒置現金，這是誠實的：沒投出去的錢也是你的本金，不投就是
+    # 一個選擇的結果，不該從分母裡拿掉。
+    benchmark = _benchmark_prices(api_token, fetch_start, end)
+    window = (dates[0], dates[-1]) if dates else (None, None)
+    portfolio_return = final_equity / initial_capital - 1
+
+    def _benchmark_return(series):
+        if not series or not dates:
+            return None
+        first = price_on_or_before(series, date.fromisoformat(dates[0]))
+        last = price_on_or_before(series, date.fromisoformat(dates[-1]))
+        if not first or not last:
+            return None
+        return last / first - 1
+
+    comparison = {
+        "window": window,
+        "portfolio_return": portfolio_return,
+        "benchmark_return": _benchmark_return(benchmark["total_return"]),
+        "benchmark_return_price_only": _benchmark_return(benchmark["price_only"]),
+    }
+    gate = check_live_trading_gate(
+        stats, initial_capital,
+        portfolio_return=portfolio_return,
+        benchmark_return=comparison["benchmark_return"])
     return {
         "mode": mode, "stop_scenario": stop_scenario, "slippage_pct": slippage_pct,
         "initial_capital": initial_capital,
@@ -353,6 +419,7 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
         "gate": gate, "equity_curve": equity_curve, "final_equity": final_equity,
         "skipped": skipped_counts, "errors": errors, "data_gaps": data_gaps,
         "codes": len(loaded), "signal_price": signal_price,
+        "comparison": comparison,
         "basis_same": basis_same, "basis_diff": basis_diff,
         "price_gaps": price_gaps,
     }
@@ -385,13 +452,30 @@ def _print_summary(r: dict) -> None:
     print(f"成交筆數 {len(r['fills'])}　已平倉交易 {s.total_trades} 筆")
     print(f"勝率 {s.win_rate:.1%}　期望值 {s.expectancy:,.0f} 元　"
           f"獲利因子 {s.profit_factor if s.profit_factor is None else round(s.profit_factor, 2)}")
-    print(f"平均R倍數 {s.avg_r_multiple}（{s.trades_with_r}/{s.total_trades} 筆有停損價）")
+    avg_r = "—" if s.avg_r_multiple is None else f"{s.avg_r_multiple:+.2f}"
+    print(f"平均R倍數 {avg_r}（{s.trades_with_r}/{s.total_trades} 筆有停損價）")
     dd = compute_max_drawdown_pct(s, r["initial_capital"])
     dd_text = f"（占初始資金 {dd:.2%}）" if dd is not None else ""
     print(f"最大回撤 {s.max_drawdown:,.0f} 元{dd_text}")
-    print(f"期末淨值 {r['final_equity']:,.0f} 元")
+    print(f"期末淨值 {r['final_equity']:,.0f} 元"
+          f"（帳戶報酬率 {r['final_equity'] / r['initial_capital'] - 1:+.2%}，"
+          "分母是初始資金、含閒置現金）")
+
+    cmp = r["comparison"]
+    pr, br = cmp["portfolio_return"], cmp["benchmark_return"]
+    if pr is None or br is None:
+        print("對照0050：資料不足，算不出報酬率對照")
+        benchmark_mark = "資料不足"
+    else:
+        px = cmp["benchmark_return_price_only"]
+        px_text = f"（純價格 {px:+.2%}）" if px is not None else ""
+        print(f"同期間對照　策略 {pr:+.2%}　vs 0050含息 {br:+.2%}{px_text}"
+              f"　（{cmp['window'][0]} ~ {cmp['window'][1]}，同一個視窗）")
+        benchmark_mark = "✓" if g.beats_benchmark else "✗"
     print(f"放行門檻：{g.status}（筆數{'✓' if g.trade_count_ok else '✗'}　"
-          f"回撤{'✓' if g.max_drawdown_ok else '✗'}　對照0050：未串接）")
+          f"回撤{'✓' if g.max_drawdown_ok else '✗'}　贏0050{benchmark_mark}）")
+    print("  ⚠️ 0050 用含息報酬，而回測這邊的部位收不到股利（除權息現金還沒接進"
+          "引擎）——這個對照刻意對策略不利，打得贏才有意義")
     if r["skipped"]:
         print("-" * 72)
         print("候選被刷掉的原因：", dict(sorted(r["skipped"].items(), key=lambda kv: -kv[1])))

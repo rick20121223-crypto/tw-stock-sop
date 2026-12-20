@@ -530,8 +530,8 @@ def compare_to_benchmark(closed_trades: List[ClosedTrade],
 
     start = min(t.entry_date for t in closed_trades)
     end = max(t.exit_date for t in closed_trades)
-    start_price = _price_on_or_before(benchmark_prices, start)
-    end_price = _price_on_or_before(benchmark_prices, end)
+    start_price = price_on_or_before(benchmark_prices, start)
+    end_price = price_on_or_before(benchmark_prices, end)
     if start_price is None or end_price is None:
         return {"portfolio_return": None, "benchmark_return": None,
                 "period_start": start, "period_end": end}
@@ -549,7 +549,7 @@ def compare_to_benchmark(closed_trades: List[ClosedTrade],
     }
 
 
-def _price_on_or_before(prices: List[Tuple[date, float]], target: date) -> Optional[float]:
+def price_on_or_before(prices: List[Tuple[date, float]], target: date) -> Optional[float]:
     candidates = [p for d, p in prices if d <= target]
     return candidates[-1] if candidates else None
 

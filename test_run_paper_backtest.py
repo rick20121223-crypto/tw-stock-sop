@@ -2,8 +2,10 @@
 
 主流程本身是 I/O 密集（抓 FinMind、讀封存檔、逐日回放），不適合放進離線
 測試——那幾塊的正確性由 paper_engine / multi_timeframe_check / performance
-各自的測試負責。這裡只測三個「算錯了不會有症狀」的小函式。
+各自的測試負責。這裡只測那幾個「算錯了不會有症狀」的小函式。
 """
+from datetime import date
+
 import pandas as pd
 
 import run_paper_backtest as rpb
@@ -86,6 +88,50 @@ def test_avg_trade_value_uses_a_rolling_window():
     spike_day = rpb._avg_trade_value(tables, "1111", days[-1])
     assert before == 10.0 * 100
     assert before < spike_day < 10.0 * 1_000_000, "應該是均值，不是當天值"
+
+
+def test_benchmark_series_are_date_price_tuples(monkeypatch):
+    """compare_to_benchmark() 要的是 (date, 收盤價) 的序列，不是 DataFrame。
+    型別轉換錯了的話它會回 None，而 None 的意思是「無法確認優於0050」——
+    放行門檻會因此永遠不過，而且看起來像是策略不夠好，不像是接線接錯。"""
+    import backtest.data_fetch as data_fetch
+
+    df = pd.DataFrame({"date": ["2026-12-17", "2026-12-18"], "close": [100.0, 110.0]})
+    monkeypatch.setattr(data_fetch, "fetch_total_return_daily", lambda *a, **k: df)
+    monkeypatch.setattr(data_fetch, "fetch_raw_daily", lambda *a, **k: df)
+
+    out = rpb._benchmark_prices("", "2026-01-01", "2026-12-18")
+    for key in ("total_return", "price_only"):
+        assert out[key] == [(date(2026, 12, 17), 100.0), (date(2026, 12, 18), 110.0)], key
+
+
+def test_benchmark_uses_total_return_for_the_gate(monkeypatch):
+    """放行門檻要用**含息**那份對照。用純價格的話 0050 的報酬被低估，門檻
+    會變得比實際好過——那是往危險方向錯（見 _benchmark_prices 的 docstring：
+    回測這邊收不到股利，所以這個對照本來就該對策略不利）。"""
+    import backtest.data_fetch as data_fetch
+
+    total_return = pd.DataFrame({"date": ["2026-01-02", "2026-12-18"], "close": [100.0, 130.0]})
+    price_only = pd.DataFrame({"date": ["2026-01-02", "2026-12-18"], "close": [100.0, 120.0]})
+    monkeypatch.setattr(data_fetch, "fetch_total_return_daily", lambda *a, **k: total_return)
+    monkeypatch.setattr(data_fetch, "fetch_raw_daily", lambda *a, **k: price_only)
+
+    out = rpb._benchmark_prices("", "2026-01-01", "2026-12-18")
+    assert out["total_return"][-1][1] > out["price_only"][-1][1], (
+        "含息序列的期末值應該高於純價格序列（配息被補回來了）")
+
+
+def test_benchmark_handles_missing_data(monkeypatch):
+    """0050 抓不到時回空序列，讓 compare_to_benchmark 回 None、門檻保守地
+    判不過——不要在這裡編一個報酬率出來。"""
+    import backtest.data_fetch as data_fetch
+
+    empty = pd.DataFrame(columns=["date", "close"])
+    monkeypatch.setattr(data_fetch, "fetch_total_return_daily", lambda *a, **k: empty)
+    monkeypatch.setattr(data_fetch, "fetch_raw_daily", lambda *a, **k: empty)
+
+    out = rpb._benchmark_prices("", "2026-01-01", "2026-12-18")
+    assert out == {"total_return": [], "price_only": []}
 
 
 def test_universe_version_records_mode_and_stock_pool_tag():
