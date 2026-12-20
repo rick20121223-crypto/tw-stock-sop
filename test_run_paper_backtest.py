@@ -134,6 +134,39 @@ def test_benchmark_handles_missing_data(monkeypatch):
     assert out == {"total_return": [], "price_only": []}
 
 
+def test_position_stops_take_the_latest_buy(monkeypatch):
+    """同一檔加碼過的話，停損價要用**最後一次**買進記錄的那個——最新那次的
+    判斷才是當下的防守位置。平倉後再進場也一樣，舊的停損價不該跟著新部位。"""
+    from performance import Fill, Position
+
+    fills = [
+        Fill(account_id="bt", code="2330", side="買", price=100.0, shares=1000,
+             fill_date=date(2026, 12, 15), fee=20.0, planned_stop_loss=90.0),
+        Fill(account_id="bt", code="2330", side="買", price=110.0, shares=500,
+             fill_date=date(2026, 12, 17), fee=20.0, planned_stop_loss=99.0),
+        Fill(account_id="bt", code="2303", side="買", price=50.0, shares=2000,
+             fill_date=date(2026, 12, 16), fee=20.0, planned_stop_loss=45.0),
+    ]
+    positions = [Position(account_id="bt", code="2330", shares=1500, avg_cost=103.3)]
+
+    stops = rpb._position_stops(fills, positions)
+    assert stops == {"2330": 99.0}, "只該有持倉中的那檔，而且取最後一次買進的停損價"
+
+
+def test_position_stops_ignores_sells_and_missing_stops():
+    from performance import Fill, Position
+
+    fills = [
+        Fill(account_id="bt", code="2330", side="買", price=100.0, shares=1000,
+             fill_date=date(2026, 12, 15), fee=20.0, planned_stop_loss=90.0),
+        # 賣單的 planned_stop_loss 是 None，不可以把停損價洗掉
+        Fill(account_id="bt", code="2330", side="賣", price=95.0, shares=500,
+             fill_date=date(2026, 12, 16), fee=20.0, tax=100.0),
+    ]
+    positions = [Position(account_id="bt", code="2330", shares=500, avg_cost=100.0)]
+    assert rpb._position_stops(fills, positions) == {"2330": 90.0}
+
+
 def test_universe_version_records_mode_and_stock_pool_tag():
     """每筆 Order/Fill 都會記這個字串，之後才分得出某筆成交是哪一版股票池、
     哪個模式跑出來的。"""

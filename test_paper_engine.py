@@ -116,6 +116,72 @@ def test_sell_signal_exits_the_whole_position():
     assert plan.orders[0].requested_shares == 3000
 
 
+class TestStopLossExit:
+    """收盤跌破停損價就出場。
+
+    這條在 2026-12-20 之前**不存在**——引擎只有「SOP 說賣出減碼」一種出場，
+    但 calc_position_size() 是假設你會在停損價出場才算得出股數的。那個
+    「單筆最大虧損 1% 淨值」的保證因此是虛構的：實測 17% 的交易虧損超過
+    1R、3 筆超過 5R、最大回撤 33%。
+    """
+
+    def _plan(self, close, stop, signal="觀望", shares=1000):
+        positions = [Position(account_id="bt", code="2330", shares=shares, avg_cost=100.0)]
+        return pe.plan_orders(
+            date(2026, 12, 18), _account(), equity=1_000_000.0, cash=0.0,
+            positions=positions,
+            signals=[_signal(signal=signal, close=close)],
+            position_stops={"2330": stop})
+
+    def test_close_below_stop_exits_everything(self):
+        plan = self._plan(close=89.0, stop=90.0, shares=3000)
+        assert len(plan.orders) == 1
+        assert plan.orders[0].side == "賣"
+        assert plan.orders[0].requested_shares == 3000
+        assert plan.orders[0].entry_reason == pe.STOP_EXIT_REASON
+
+    def test_close_exactly_at_the_stop_exits(self):
+        """停損價是防守線，踩在線上就算破——比「嚴格小於」保守一格。"""
+        assert self._plan(close=90.0, stop=90.0).orders[0].entry_reason == pe.STOP_EXIT_REASON
+
+    def test_close_above_the_stop_does_not_exit(self):
+        assert self._plan(close=91.0, stop=90.0).orders == []
+
+    def test_no_stop_recorded_means_no_stop_exit(self):
+        """沒帶 position_stops 時＝2026-12-20 之前的行為，只有訊號會出場。"""
+        positions = [Position(account_id="bt", code="2330", shares=1000, avg_cost=100.0)]
+        plan = pe.plan_orders(date(2026, 12, 18), _account(), 1_000_000.0, 0.0,
+                               positions, [_signal(signal="觀望", close=1.0)])
+        assert plan.orders == []
+
+    def test_stop_hit_and_sell_signal_on_the_same_day_emits_one_order(self):
+        """兩個條件同一天都成立時只能有一張單——動作與價格完全一樣，下兩張
+        會賣掉兩倍股數（而且第二張會在 FIFO 配對時變成超賣）。"""
+        plan = self._plan(close=89.0, stop=90.0, signal="賣出減碼")
+        assert len(plan.orders) == 1
+
+    def test_stop_exit_takes_precedence_in_the_recorded_reason(self):
+        """理由記「停損出場」而不是「賣出減碼」：風險控制的優先序高於結構
+        判讀，而且事後要分得出一筆出場到底是哪一種。"""
+        order = self._plan(close=89.0, stop=90.0, signal="賣出減碼").orders[0]
+        assert order.entry_reason == pe.STOP_EXIT_REASON
+        assert "跌破停損價" in order.entry_reason_detail
+
+    def test_stop_on_a_code_not_held_does_nothing(self):
+        plan = pe.plan_orders(date(2026, 12, 18), _account(), 1_000_000.0, 1_000_000.0,
+                               [], [_signal(signal="觀望", close=1.0)],
+                               position_stops={"2330": 90.0})
+        assert plan.orders == []
+
+    def test_stop_exit_reason_reaches_the_fill(self):
+        """Fill.exit_reason 要帶著它，不然報告分不出出場原因的組成。"""
+        d0 = date(2026, 12, 18)
+        plan = self._plan(close=89.0, stop=90.0)
+        prices = {("2330", d0): {"open": 89.5, "close": 89.0, "prev_close": 95.0}}
+        fills = pe.execute_orders(plan.orders, [d0], _lookup(prices))
+        assert fills[0].exit_reason == pe.STOP_EXIT_REASON
+
+
 def test_sell_signal_without_holding_produces_nothing():
     """沒持股就沒東西可賣，不該生出一張放空單。"""
     plan = pe.plan_orders(date(2026, 12, 18), _account(), equity=1_000_000.0,

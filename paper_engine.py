@@ -26,6 +26,22 @@
 ② 不模擬當沖。盤後定價交易（目前的成交模式）本來就不可能當天買當天賣，
    所以 `Fill.is_day_trade` 一律 False、證交稅一律不套當沖減半。
 
+停損出場（2026-12-20 新增）：在這之前引擎**只有**「SOP 說賣出減碼」一種出場，
+而 `calc_position_size()` 是**假設你會在停損價出場**才算得出股數的——那個「單筆
+最大虧損 1% 淨值」的保證因此是虛構的。實測（流動性前100中性股票池、9個月）：
+17% 的交易虧損超過 1R、10筆超過 2R、3筆超過 5R，最大回撤 33%。
+
+兩個刻意的設計選擇：
+  - **收盤跌破停損價 → 當天收盤價出場**，不是「盤中碰到停損價就在停損價成交」。
+    成交模式是盤後定價交易（見 fill_rules），那個制度下根本下不了盤中停損單，
+    是收盤後才決定、用收盤價成交。假設總是在停損價成交會低估跳空風險——實際
+    上收盤可能遠低於停損價，虧損因此仍可能超過 1R，那是真實的、要留著。
+  - **用進場當下記錄的停損價，不是每天重算的移動停損**。這次要修的是「部位
+    大小的依據從沒被執行」這個自相矛盾，固定停損才對得起當初的計算。移動
+    停損是另一個策略問題（而且 SOP 自己的結構出場——生死線下彎又跌破——本來
+    就在 key_ma_down_veto 裡了），不在這次範圍。
+  - 同一檔有加碼時用**最後一次**買進的停損價（最新一次的判斷）。
+
 ⚠️ 合格性只做了流動性這一項。eligibility.is_eligible() 還有處置股/全額交割股/
 新股上市未滿N日三項檢查，但那些要即時查 TWSE 公告，資料來源還沒接
 （eligibility.py 開頭列了待接的官方來源）。自選核心持股清單看不出差別，
@@ -59,6 +75,9 @@ from sop_decision import RULES
 
 BUY_SIGNALS = ("買進", "加碼")
 SELL_SIGNALS = ("賣出減碼",)
+# 停損出場的理由字串。跟 SOP 的「賣出減碼」分開記，事後才分得出一筆出場是
+# 結構轉弱還是風險控制。
+STOP_EXIT_REASON = "停損出場"
 
 _STOP_LOSS_MA = RULES["entry_rules"]["trial"]["failure_exit"]["stop_loss_ma"]
 _PRIORITY = TRADING_RULES["priority"]
@@ -126,13 +145,18 @@ def stop_loss_price(df_day: pd.DataFrame, scenario: Optional[str] = None) -> Opt
 def plan_orders(as_of_date: date, account, equity: float, cash: float,
                  positions: List, signals: List[SignalRow],
                  lot_mode: Optional[str] = None,
-                 universe_version: str = "") -> PlanResult:
+                 universe_version: str = "",
+                 position_stops: Optional[Dict[str, float]] = None) -> PlanResult:
     """把某一天的訊號轉成委託單。純函式：不讀寫任何帳本、不打API。
 
     account：需要有 max_loss_pct / max_position_pct / max_holdings_count
     （即 ledger_store.Account）。
     positions：目前持倉（performance.Position），用來決定賣出股數、以及
     一筆買單算「新開倉」還是「加碼」。
+    position_stops：{代號: 停損價}，目前持倉各自的停損價（由呼叫端從成交
+    紀錄取最後一次買進的 planned_stop_loss）。有帶的話，收盤跌破停損價就
+    出場——見模組 docstring 的「停損出場」。不帶＝只有 SOP 訊號會出場，
+    那是 2026-12-20 之前的行為，部位大小的依據會變成虛構的。
     lot_mode：不傳就從 paper_trading.yaml 的 lot_handling.mode 讀（設定檔
     是單一來源，呼叫端不要各自寫死）。
 
@@ -145,18 +169,30 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
         lot_mode = PAPER_TRADING["lot_handling"]["mode"]
 
     held = {p.code: p for p in positions}
+    stops = position_stops or {}
     result = PlanResult()
 
-    # --- 賣出：持股且訊號轉為賣出減碼 -> 全部出場（見模組 docstring 簡化①）
+    # --- 賣出：①收盤跌破停損價 或 ②訊號轉為賣出減碼 -> 全部出場
+    #     兩個條件同一天都成立時只下一張單，理由記「停損出場」——風險控制的
+    #     優先序高於結構判讀，而且兩者的動作與價格完全一樣。
     for row in signals:
-        if row.signal in SELL_SIGNALS and row.code in held:
-            result.orders.append(Order(
-                account_id=account.account_id, code=row.code, side="賣",
-                signal_date=as_of_date, entry_reason=row.signal,
-                entry_reason_detail=row.entry_reason_detail,
-                requested_shares=held[row.code].shares,
-                universe_version=universe_version,
-            ))
+        if row.code not in held:
+            continue
+        stop = stops.get(row.code)
+        hit_stop = stop is not None and row.close <= stop
+        if not hit_stop and row.signal not in SELL_SIGNALS:
+            continue
+        reason = STOP_EXIT_REASON if hit_stop else row.signal
+        detail = row.entry_reason_detail
+        if hit_stop:
+            detail = f"收盤 {row.close:.2f} 跌破停損價 {stop:.2f}｜{detail}"
+        result.orders.append(Order(
+            account_id=account.account_id, code=row.code, side="賣",
+            signal_date=as_of_date, entry_reason=reason,
+            entry_reason_detail=detail,
+            requested_shares=held[row.code].shares,
+            universe_version=universe_version,
+        ))
 
     # --- 買進／加碼
     # 流動性門檻只擋買進，不擋賣出：已經持有的部位變得沒量時，還是得讓它

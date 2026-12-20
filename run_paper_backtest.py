@@ -324,6 +324,7 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
 
     cash = initial_capital
     all_fills: list = []
+    exit_reasons: dict = {}
     equity_curve = []
     skipped_counts: dict = {}
     data_gaps = 0
@@ -385,7 +386,8 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
 
         plan = pe.plan_orders(date.fromisoformat(as_of), account, equity, cash,
                                positions, signals,
-                               universe_version=_universe_version(mode, universe))
+                               universe_version=_universe_version(mode, universe),
+                               position_stops=_position_stops(all_fills, positions))
         for s in plan.skipped:
             key = s["binding_constraint"]
             skipped_counts[key] = skipped_counts.get(key, 0) + 1
@@ -395,6 +397,8 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
         for f in fills:
             gross = f.price * f.shares
             cash += (-gross - f.fee) if f.side == "買" else (gross - f.fee - f.tax)
+            if f.side == "賣":
+                exit_reasons[f.exit_reason] = exit_reasons.get(f.exit_reason, 0) + 1
         all_fills.extend(fills)
         equity_curve.append((as_of, equity))
 
@@ -445,9 +449,25 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
         "skipped": skipped_counts, "errors": errors, "data_gaps": data_gaps,
         "codes": len(loaded), "signal_price": signal_price,
         "comparison": comparison, "universe": universe,
+        "exit_reasons": exit_reasons,
         "basis_same": basis_same, "basis_diff": basis_diff,
         "price_gaps": price_gaps,
     }
+
+
+def _position_stops(fills, positions) -> dict:
+    """目前持倉各自的停損價＝該檔**最後一次買進**記錄的 planned_stop_loss。
+
+    為什麼取最後一次：同一檔加碼過的話，最新那次的判斷才是當下的防守位置。
+    平倉後再進場也一樣——舊的那筆停損價不該跟著新部位。
+    fills 是依日期順序 append 的，所以後面的直接覆蓋前面的。
+    """
+    held = {p.code for p in positions}
+    stops = {}
+    for f in fills:
+        if f.side == "買" and f.code in held and f.planned_stop_loss is not None:
+            stops[f.code] = float(f.planned_stop_loss)
+    return stops
 
 
 def _universe_version(mode: str, universe: str) -> str:
@@ -523,6 +543,13 @@ def _print_summary(r: dict) -> None:
           f"回撤{'✓' if g.max_drawdown_ok else '✗'}　贏0050{benchmark_mark}）")
     print("  ⚠️ 0050 用含息報酬，而回測這邊的部位收不到股利（除權息現金還沒接進"
           "引擎）——這個對照刻意對策略不利，打得贏才有意義")
+    exits = r.get("exit_reasons") or {}
+    if exits:
+        print("-" * 72)
+        total_exits = sum(exits.values())
+        parts = "　".join(f"{k} {v}筆({v / total_exits:.0%})"
+                           for k, v in sorted(exits.items(), key=lambda kv: -kv[1]))
+        print(f"出場原因：{parts}")
     if r["skipped"]:
         print("-" * 72)
         print("候選被刷掉的原因：", dict(sorted(r["skipped"].items(), key=lambda kv: -kv[1])))
