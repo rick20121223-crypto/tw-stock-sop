@@ -149,7 +149,9 @@ def _render_account(account_id: str) -> None:
         col7.metric(
             "平均R倍數",
             f"{stats.avg_r_multiple:.2f}" if stats.avg_r_multiple is not None else "—",
-            help=f"{stats.trades_with_r}/{stats.total_trades} 筆有填停損價，僅這些筆數納入R倍數統計",
+            help=f"{stats.trades_with_r}/{stats.total_trades} 筆有**有效**停損價，僅這些筆數納入R倍數統計"
+                  "（沒填、或停損價離進場價不到 trading_rules.yaml 的"
+                  " risk_guard.min_stop_distance_pct 的，都不算——分母太小算出來的R沒有意義）",
         )
         col8.metric("平均持有天數", f"{stats.avg_holding_days:.1f}")
 
