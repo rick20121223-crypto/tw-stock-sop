@@ -285,3 +285,21 @@ def test_the_last_day_trades_are_in_the_final_equity():
     last = r["daily"][-1]
     assert last.positions_value == 0.0, "最後一天賣光了，期末淨值不該還掛著部位"
     assert last.total_equity == pytest.approx(last.cash)
+
+
+def test_an_order_that_never_fills_is_counted_not_silently_dropped():
+    """買單連續漲停鎖死超過順延上限 → 取消。在這之前沒有「取消」這回事
+    （整份交易日清單餵進去，鎖幾天都會在未來某天成交），所以報告裡沒地方
+    看得到這些單；現在會真的消失，要數出來。"""
+    days = ["2026-12-16", "2026-12-17", "2026-12-18", "2026-12-21", "2026-12-22"]
+    closes = [100.00, 110.00, 121.00, 133.10, 146.41]  # 連5根漲停（每根都是前收*1.1）
+    prevs = [90.91] + closes[:-1]
+    rows = {"1111": {d: (p, c) for d, p, c in zip(days, prevs, closes)}}
+
+    r = rpb._replay(days, _signals_from({"2026-12-16": [_buy()]}),
+                     _lookup_from(rows), _bt_account(), 1_000_000.0, COSTS)
+
+    assert r["fills"] == []
+    assert r["cancelled"] == 1
+    assert r["pending_at_end"] == 0
+    assert r["daily"][-1].total_equity == 1_000_000.0

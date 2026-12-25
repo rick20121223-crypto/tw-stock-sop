@@ -295,6 +295,7 @@ def _replay(dates, signals_for, price_lookup, account, initial_capital: float,
     skipped_counts: dict = {}
     daily: list = []
     pending: list = []  # 下了還沒成交的委託，跨日帶著走
+    cancelled = 0       # 買單順延次數用完被取消的張數
 
     def _close(code, d):
         """compute_daily_equity() 要的是「只回收盤價」的 lookup，跟
@@ -332,14 +333,17 @@ def _replay(dates, signals_for, price_lookup, account, initial_capital: float,
                 exit_reasons[f.exit_reason] = exit_reasons.get(f.exit_reason, 0) + 1
         all_fills.extend(fills)
         # deferred＝還在等（跌停/漲停/當天沒價），明天再試；cancelled＝買單
-        # 順延次數用完，丟掉不再追
+        # 順延次數用完，丟掉不再追——但要數出來，不然那些單會在報告裡
+        # 無聲消失（修正前根本沒有「取消」這回事，鎖幾天都會在未來某天成交）
+        cancelled += sum(1 for o in orders if o.status == "cancelled")
         pending = [o for o in orders if o.status == "deferred"]
 
         daily.append(compute_daily_equity(account.account_id, initial_capital, cash,
                                            compute_positions(all_fills), _close, day))
 
     return {"fills": all_fills, "daily": daily, "cash": cash,
-            "exit_reasons": exit_reasons, "skipped": skipped_counts}
+            "exit_reasons": exit_reasons, "skipped": skipped_counts,
+            "cancelled": cancelled, "pending_at_end": len(pending)}
 
 
 def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage_pct: float,
@@ -511,6 +515,8 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
         "exit_reasons": exit_reasons,
         "basis_same": basis_same, "basis_diff": basis_diff,
         "price_gaps": price_gaps,
+        "cancelled_orders": replayed["cancelled"],
+        "pending_at_end": replayed["pending_at_end"],
     }
 
 
@@ -620,6 +626,9 @@ def _print_summary(r: dict) -> None:
     if r["skipped"]:
         print("-" * 72)
         print("候選被刷掉的原因：", dict(sorted(r["skipped"].items(), key=lambda kv: -kv[1])))
+    if r.get("cancelled_orders") or r.get("pending_at_end"):
+        print(f"委託沒成交：取消 {r.get('cancelled_orders', 0)} 張（買單漲停順延用完）、"
+              f"回測結束時還在等 {r.get('pending_at_end', 0)} 張")
     checked = r["basis_same"] + r["basis_diff"]
     if checked:
         print("-" * 72)
