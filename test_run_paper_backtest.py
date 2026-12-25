@@ -1,12 +1,14 @@
 """run_paper_backtest 的純函式部分。
 
-主流程本身是 I/O 密集（抓 FinMind、讀封存檔、逐日回放），不適合放進離線
-測試——那幾塊的正確性由 paper_engine / multi_timeframe_check / performance
-各自的測試負責。這裡只測那幾個「算錯了不會有症狀」的小函式。
+資料載入（抓 FinMind、讀封存檔）是 I/O 密集、不放進離線測試——那幾塊的
+正確性由 paper_engine / multi_timeframe_check / performance 各自的測試負責。
+這裡測兩種東西：那幾個「算錯了不會有症狀」的小函式，以及 _replay() 逐日
+回放本身（訊號怎麼來由 callback 餵，所以不需要任何 I/O）。
 """
 from datetime import date
 
 import pandas as pd
+import pytest
 
 import run_paper_backtest as rpb
 
@@ -181,3 +183,105 @@ def test_universe_version_records_mode_and_stock_pool_tag():
     liq_tag = rpb._universe_version("full_mtf", "liquidity")
     assert TRADING_RULES["stock_pool"]["version_tag"] not in liq_tag
     assert "liquidity" in liq_tag
+
+
+# ------------------------------------------------------------------
+# _replay()：逐日回放。這段原本寫在 run() 裡、沒有任何測試覆蓋，而「訊號日
+# 就把未來成交計入持倉與現金」這個 bug 就長在這裡——抽出來才測得到。
+# ------------------------------------------------------------------
+import paper_engine as pe  # noqa: E402
+from ledger_store import Account  # noqa: E402
+from performance import COSTS, calc_fee  # noqa: E402
+
+
+def _bt_account(**kwargs):
+    defaults = dict(account_id="bt", label="回測", initial_capital=1_000_000.0,
+                     max_position_pct=0.10, max_holdings_count=8, max_loss_pct=0.01)
+    defaults.update(kwargs)
+    return Account(**defaults)
+
+
+def _lookup_from(rows):
+    """rows: {code: {day: (prev_close, close)}}，跟 _price_lookup_from() 同樣
+    接受 str 或 date（內部一律 str(d)[:10]）。"""
+    def lookup(code, d):
+        row = rows.get(code, {}).get(str(d)[:10])
+        if row is None:
+            return None
+        return {"open": row[1], "close": row[1], "prev_close": row[0]}
+    return lookup
+
+
+def _signals_from(by_day):
+    """by_day: {day: [SignalRow]}"""
+    return lambda as_of: by_day.get(as_of, [])
+
+
+def _buy(code="1111", close=100.0, stop=90.0):
+    return pe.SignalRow(code=code, name=f"股{code}", signal="買進", close=close,
+                         stop_loss=stop, avg_trade_value_20d=1e9)
+
+
+def test_locked_buy_does_not_touch_cash_or_positions_until_it_fills():
+    """訊號日漲停鎖死 → 那天不可能成交。在這之前 execute_orders() 吃的是
+    整份交易日清單，會回傳一個**未來**的 fill_date，而呼叫端當場就扣現金、
+    算進持倉——訊號日的淨值、部位上限、FIFO 全都含了一筆還沒發生的成交。"""
+    days = ["2026-12-16", "2026-12-17", "2026-12-18"]
+    rows = {"1111": {
+        "2026-12-16": (90.91, 100.00),   # round(90.91*1.1, 2) == 100.00 -> 漲停鎖死
+        "2026-12-17": (100.00, 109.99),  # 漲停價 110.00，沒鎖住 -> 這天才成交
+        "2026-12-18": (109.99, 109.99),
+    }}
+    r = rpb._replay(days, _signals_from({"2026-12-16": [_buy()]}),
+                     _lookup_from(rows), _bt_account(), 1_000_000.0, COSTS)
+
+    assert [f.fill_date for f in r["fills"]] == [date(2026, 12, 17)]
+    assert r["fills"][0].price == 109.99
+
+    day0 = r["daily"][0]
+    assert day0.cash == 1_000_000.0, "訊號日漲停鎖死，現金不該在這天就被扣"
+    assert day0.positions_value == 0.0, "還沒成交，不該有持倉"
+
+    cost = 109.99 * 1000
+    day1 = r["daily"][1]
+    assert day1.cash == pytest.approx(1_000_000.0 - cost - calc_fee(109.99, 1000))
+    assert day1.positions_value == pytest.approx(cost)
+
+
+def test_same_code_is_not_ordered_again_while_an_order_is_still_pending():
+    """鎖住順延期間，訊號天天都還在。不擋的話每天都再下一張，解鎖那天
+    一次成交好幾筆（部位會變成原本規劃的好幾倍）。"""
+    days = ["2026-12-16", "2026-12-17", "2026-12-18"]
+    rows = {"1111": {
+        "2026-12-16": (90.91, 100.00),   # 鎖
+        "2026-12-17": (100.00, 110.00),  # 鎖
+        "2026-12-18": (110.00, 111.00),  # 解鎖
+    }}
+    signals = {d: [_buy(close=rows["1111"][d][1],
+                         stop=rows["1111"][d][1] * 0.9)] for d in days}
+    # 單檔部位上限放寬到 50%，否則「第二張單」會被部位上限擋掉，測不出
+    # 在途委託有沒有被重複下
+    r = rpb._replay(days, _signals_from(signals), _lookup_from(rows),
+                     _bt_account(max_position_pct=0.50), 1_000_000.0, COSTS)
+
+    assert len(r["fills"]) == 1, "同一檔在途委託沒成交前，不該再下第二張"
+    assert r["skipped"].get("pending_order") == 2
+
+
+def test_the_last_day_trades_are_in_the_final_equity():
+    """期末淨值原本取自「當天交易**前**」的快照，等於整條曲線差一天、
+    最後一天的成交完全沒算進去。要用每日淨值算回撤，這個時點必須先修對。"""
+    days = ["2026-12-16", "2026-12-17"]
+    rows = {"1111": {
+        "2026-12-16": (99.00, 100.00),
+        "2026-12-17": (100.00, 105.00),
+    }}
+    sell = pe.SignalRow(code="1111", name="股1111", signal="賣出減碼", close=105.0,
+                         stop_loss=None, avg_trade_value_20d=1e9)
+    r = rpb._replay(days, _signals_from({"2026-12-16": [_buy()], "2026-12-17": [sell]}),
+                     _lookup_from(rows), _bt_account(), 1_000_000.0, COSTS)
+
+    assert [f.side for f in r["fills"]] == ["買", "賣"]
+    last = r["daily"][-1]
+    assert last.positions_value == 0.0, "最後一天賣光了，期末淨值不該還掛著部位"
+    assert last.total_equity == pytest.approx(last.cash)

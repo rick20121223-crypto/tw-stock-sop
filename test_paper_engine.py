@@ -438,3 +438,34 @@ def test_engine_imports_without_streamlit():
     out = subprocess.run([sys.executable, "-c", code],
                           cwd=Path(__file__).parent, capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
+
+
+# ------------------------------------------------------------------
+# 在途委託：同一檔已經有一張沒成交的單時，不要再下第二張
+# （漲停/跌停順延期間訊號天天都在，不擋的話買單會重複下、賣單會超賣）
+# ------------------------------------------------------------------
+
+def test_pending_buy_blocks_a_second_order_for_the_same_code():
+    plan = pe.plan_orders(date(2026, 12, 17), _account(), 1_000_000.0, 1_000_000.0,
+                           [], [_signal()], pending_codes={"2330"})
+
+    assert plan.orders == []
+    assert [s["binding_constraint"] for s in plan.skipped] == ["pending_order"]
+
+
+def test_pending_sell_is_not_ordered_again_while_it_waits():
+    """跌停鎖住的賣單順延期間，部位還在、賣訊也還在。再下一張的話
+    FIFO 配對會變成賣掉兩倍股數（超賣）。"""
+    positions = [Position(account_id="bt", code="2330", shares=1000, avg_cost=100.0)]
+    plan = pe.plan_orders(date(2026, 12, 17), _account(), 1_000_000.0, 500_000.0,
+                           positions, [_signal(signal="賣出減碼")],
+                           pending_codes={"2330"})
+
+    assert plan.orders == []
+
+
+def test_pending_order_on_another_code_does_not_block_this_one():
+    plan = pe.plan_orders(date(2026, 12, 17), _account(), 1_000_000.0, 1_000_000.0,
+                           [], [_signal()], pending_codes={"9999"})
+
+    assert [o.code for o in plan.orders] == ["2330"]

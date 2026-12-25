@@ -20,7 +20,7 @@ import math
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import yaml
 
@@ -435,7 +435,10 @@ class PerformanceStats:
     win_rate: float
     avg_win: float
     avg_loss: float
-    profit_factor: Optional[float]
+    # 平均獲利 ÷ 平均虧損。原本叫 profit_factor，但那個名字在交易文獻裡指的
+    # 是「總獲利 ÷ 總虧損」，是另一個指標——同一個名字掛著另一個公式，摘要
+    # 才會印成「獲利因子」。績效頁的標籤一直都是「盈虧比」，名字跟著它走。
+    payoff_ratio: Optional[float]
     expectancy: float
     avg_r_multiple: Optional[float]
     trades_with_r: int
@@ -449,7 +452,9 @@ def compute_stats(closed_trades: List[ClosedTrade], source: Optional[str] = None
                    strip_slippage: bool = False) -> PerformanceStats:
     """win = net_pnl > 0；loss = net_pnl <= 0（打平算虧損，偏保守）。
     equity_curve 依exit_date排序累加；max_drawdown是累積損益曲線上任一
-    高點到之後低點的最大跌幅（正數）。source給"system"或"manual"時只納入
+    高點到之後低點的最大跌幅（正數）。⚠️ 這兩個都是**已實現口徑**：曲線
+    只在平倉那天才有點，未平倉部位的帳面損益完全看不到。要含未實現損益的
+    回撤用 max_drawdown_from_equity()（放行門檻用的是那個）。source給"system"或"manual"時只納入
     該來源的交易（例如只看系統自動單的績效，排除人工介入單），留None
     (預設)則不篩選、兩種來源都算。多帳戶比較請由呼叫端先依account_id
     篩好closed_trades再各自呼叫這個函式，這裡不內建跨帳戶分組。
@@ -479,7 +484,7 @@ def compute_stats(closed_trades: List[ClosedTrade], source: Optional[str] = None
     win_rate = len(wins) / total if total else 0.0
     avg_win = sum(wins) / len(wins) if wins else 0.0
     avg_loss = sum(losses) / len(losses) if losses else 0.0
-    profit_factor = (avg_win / abs(avg_loss)) if avg_loss else None
+    payoff_ratio = (avg_win / abs(avg_loss)) if avg_loss else None
     expectancy = win_rate * avg_win + (1 - win_rate) * avg_loss
 
     r_values = [t.r_multiple for t in closed_trades if t.r_multiple is not None]
@@ -505,7 +510,7 @@ def compute_stats(closed_trades: List[ClosedTrade], source: Optional[str] = None
         win_rate=win_rate,
         avg_win=avg_win,
         avg_loss=avg_loss,
-        profit_factor=profit_factor,
+        payoff_ratio=payoff_ratio,
         expectancy=expectancy,
         avg_r_multiple=avg_r_multiple,
         trades_with_r=len(r_values),
@@ -607,35 +612,88 @@ class GateResult:
     status: str  # "達標"/"未達標"/"資料不足"——交易筆數未達下限時固定是"資料不足"，蓋過其他條件
     beats_benchmark: Optional[bool]  # None=還沒有足夠資料能比較
     max_drawdown_ok: bool
-    max_drawdown_pct: Optional[float]  # None=base_equity無效，算不出百分比
+    max_drawdown_pct: Optional[float]  # 每日淨值口徑（占峰值）。None=沒有每日淨值曲線，算不出來
     trade_count_ok: bool
+    realized_drawdown_pct: Optional[float] = None  # 已實現口徑÷初始資金，另列對照用，不是門檻依據
     forward_vs_backtest_note: str = "尚未串接"  # 占位欄位，前向結果與回測是否相近，之後再接
 
 
-def compute_max_drawdown_pct(stats: PerformanceStats, base_equity: float) -> Optional[float]:
-    """把stats.max_drawdown（絕對金額）換算成占base_equity（通常傳帳戶的
-    initial_capital）的比例。base_equity為0（或None等falsy值）時回傳None
-    （算不出有意義的百分比）。check_live_trading_gate()內部跟績效統計頁
-    上半部統計卡片的「最大回撤」百分比都呼叫這個函式，確保兩處用的是
-    同一套公式、數字對得起來，不會各自重算一次。"""
+def compute_realized_drawdown_pct(stats: PerformanceStats, base_equity: float) -> Optional[float]:
+    """**已實現口徑**的回撤比例：stats.max_drawdown（平倉損益曲線的最大
+    回落金額）÷ base_equity（通常是帳戶的 initial_capital）。base_equity
+    為0（或None等falsy值）時回傳None。
+
+    ⚠️ 這個口徑系統性低估風險：曲線只在平倉那天才有點，部位抱著帳面虧
+    30% 不平倉的話它是平的。放行門檻已經改吃每日淨值口徑
+    （max_drawdown_from_equity），這個數字留著**另列對照**用，不是門檻
+    的依據。頁面與門檻面板共用這個函式算它，確保兩處數字對得起來。"""
     return (stats.max_drawdown / base_equity) if base_equity else None
+
+
+@dataclass
+class EquityDrawdown:
+    amount: float                   # 峰值到谷底的金額（正數；沒有回撤就是0）
+    pct: Optional[float]            # 占**峰值**的比例；曲線空的或峰值<=0時None
+    peak_date: Optional[date] = None
+    trough_date: Optional[date] = None
+
+
+def max_drawdown_from_equity(equity_curve: Sequence[Tuple[date, float]]) -> EquityDrawdown:
+    """**每日淨值口徑**的最大回撤：淨值（現金＋持倉市值，含未實現損益）
+    曲線上任一峰值到之後谷底的最大**比例**跌幅。
+
+    為什麼用比例挑而不是用金額挑：200萬跌到150萬（-25%、50萬）跟100萬跌到
+    60萬（-40%、40萬）比，後者才是比較嚴重的那一段。「最大回撤」講的是
+    比例，所以挑比例最深的那一段，amount 回報的是同一段的金額（兩者可能
+    不是同一段，不要分開看）。
+
+    分母是峰值不是初始資金：回撤問的是「從當時的高點回落多少」，賺了一倍
+    之後回吐的那筆錢，分母不該還是原來的本金。
+
+    equity_curve：(日期, 淨值) 依時間升冪排列，**呼叫端要先排好**（這裡不
+    自己排，日期可能是字串也可能是 date，排序規則不該由這個函式猜）。
+    曲線空的時候 pct 回 None（算不出來，不是0）——門檻那邊要分得出「沒有
+    回撤」跟「沒有資料」。
+    """
+    worst = EquityDrawdown(amount=0.0, pct=None if not equity_curve else 0.0)
+    peak_value: Optional[float] = None
+    peak_date = None
+    for day, value in equity_curve:
+        if peak_value is None or value > peak_value:
+            peak_value, peak_date = value, day
+            continue
+        if peak_value <= 0:
+            continue
+        pct = (peak_value - value) / peak_value
+        if worst.pct is None or pct > worst.pct:
+            worst = EquityDrawdown(amount=peak_value - value, pct=pct,
+                                    peak_date=peak_date, trough_date=day)
+    return worst
 
 
 def check_live_trading_gate(stats: PerformanceStats, base_equity: float,
                              portfolio_return: Optional[float],
                              benchmark_return: Optional[float],
+                             equity_curve: Optional[Sequence[Tuple[date, float]]] = None,
                              rules: Dict = TRADING_RULES) -> GateResult:
     """「放行實單標準」：扣成本後報酬優於0050、最大回撤不超過門檻、已平倉
-    交易筆數達到下限，三者同時成立才算放行。`base_equity`通常傳帳戶的
-    `initial_capital`，用來把`stats.max_drawdown`（絕對金額）換算成占淨值
-    的百分比。portfolio_return/benchmark_return任一為None（還沒有足夠資料
-    算出報酬率對照）時，視為「無法確認優於0050」，`require_beat_benchmark`
-    開著的話這條件就不算過（寧可保守，不猜）。"""
+    交易筆數達到下限，三者同時成立才算放行。portfolio_return/benchmark_return
+    任一為None（還沒有足夠資料算出報酬率對照）時，視為「無法確認優於0050」，
+    `require_beat_benchmark`開著的話這條件就不算過（寧可保守，不猜）。
+
+    `equity_curve`：**每日淨值**（現金＋持倉市值，含未實現損益）序列，回撤
+    門檻用它算（占峰值）。不帶或是空的 → `max_drawdown_pct` 是 None、回撤
+    這條件**不算過**：沒有每日淨值紀錄時不退回已實現口徑，那個口徑系統性
+    低估（部位抱著帳面虧30%不平倉的話它是0），會讓門檻看起來有在守、實際
+    上守的是一個假的數字。
+
+    `base_equity`（通常是帳戶的 initial_capital）現在只用來算另列對照的
+    `realized_drawdown_pct`，不參與放行判斷。"""
     gate_cfg = rules["live_trading_gate"]
 
     trade_count_ok = stats.total_trades >= gate_cfg["min_trade_count"]
 
-    max_drawdown_pct = compute_max_drawdown_pct(stats, base_equity)
+    max_drawdown_pct = max_drawdown_from_equity(equity_curve or []).pct
     max_drawdown_ok = max_drawdown_pct is not None and max_drawdown_pct <= gate_cfg["max_drawdown_pct"]
 
     if portfolio_return is None or benchmark_return is None:
@@ -661,4 +719,5 @@ def check_live_trading_gate(stats: PerformanceStats, base_equity: float,
         max_drawdown_ok=max_drawdown_ok,
         max_drawdown_pct=max_drawdown_pct,
         trade_count_ok=trade_count_ok,
+        realized_drawdown_pct=compute_realized_drawdown_pct(stats, base_equity),
     )

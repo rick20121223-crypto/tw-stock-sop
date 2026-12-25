@@ -146,7 +146,8 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
                  positions: List, signals: List[SignalRow],
                  lot_mode: Optional[str] = None,
                  universe_version: str = "",
-                 position_stops: Optional[Dict[str, float]] = None) -> PlanResult:
+                 position_stops: Optional[Dict[str, float]] = None,
+                 pending_codes: Optional[set] = None) -> PlanResult:
     """把某一天的訊號轉成委託單。純函式：不讀寫任何帳本、不打API。
 
     account：需要有 max_loss_pct / max_position_pct / max_holdings_count
@@ -157,6 +158,10 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
     紀錄取最後一次買進的 planned_stop_loss）。有帶的話，收盤跌破停損價就
     出場——見模組 docstring 的「停損出場」。不帶＝只有 SOP 訊號會出場，
     那是 2026-12-20 之前的行為，部位大小的依據會變成虛構的。
+    pending_codes：目前還有**在途委託**（下了還沒成交，例如漲跌停鎖住順延中）
+    的代號。這些檔這天不再下新單——鎖住期間訊號天天都還在，不擋的話買單會
+    每天再下一張、解鎖那天一次成交好幾筆（部位變成原本規劃的好幾倍），賣單
+    則會在 FIFO 配對時變成超賣。
     lot_mode：不傳就從 paper_trading.yaml 的 lot_handling.mode 讀（設定檔
     是單一來源，呼叫端不要各自寫死）。
 
@@ -170,13 +175,14 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
 
     held = {p.code: p for p in positions}
     stops = position_stops or {}
+    pending = pending_codes or set()
     result = PlanResult()
 
     # --- 賣出：①收盤跌破停損價 或 ②訊號轉為賣出減碼 -> 全部出場
     #     兩個條件同一天都成立時只下一張單，理由記「停損出場」——風險控制的
     #     優先序高於結構判讀，而且兩者的動作與價格完全一樣。
     for row in signals:
-        if row.code not in held:
+        if row.code not in held or row.code in pending:
             continue
         stop = stops.get(row.code)
         hit_stop = stop is not None and row.close <= stop
@@ -200,6 +206,14 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
     buy_rows = []
     for row in signals:
         if row.signal not in BUY_SIGNALS:
+            continue
+        if row.code in pending:
+            result.skipped.append({
+                "code": row.code, "signal": row.signal,
+                "binding_constraint": "pending_order",
+                "reasons": ["這檔還有在途委託（下了還沒成交），成交前不再下單"],
+                "priority_rank": None,
+            })
             continue
         if row.avg_trade_value_20d < _MIN_AVG_TRADE_VALUE:
             result.skipped.append({

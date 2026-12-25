@@ -255,7 +255,7 @@ def test_stats_use_net_not_gross():
     assert stats.total_trades == 2 and stats.win_rate == 0.5
     assert stats.avg_win == 9477 and stats.avg_loss == -5465
     assert stats.expectancy == pytest.approx((9477 - 5465) / 2)
-    assert stats.profit_factor == pytest.approx(9477 / 5465)
+    assert stats.payoff_ratio == pytest.approx(9477 / 5465)
     assert stats.max_drawdown == 5465
     assert stats.equity_curve[-1] == (date(2026, 12, 4), 9477 - 5465)
 
@@ -326,4 +326,4 @@ def test_mixed_r_and_no_r_trades_average_only_those_with_r():
 def test_stats_on_empty_list():
     s = compute_stats([])
     assert s.total_trades == 0 and s.win_rate == 0.0 and s.max_drawdown == 0.0
-    assert s.profit_factor is None and s.avg_r_multiple is None and s.equity_curve == []
+    assert s.payoff_ratio is None and s.avg_r_multiple is None and s.equity_curve == []

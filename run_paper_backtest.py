@@ -84,10 +84,12 @@ from performance import (
     Fill,
     price_on_or_before,
     check_live_trading_gate,
-    compute_max_drawdown_pct,
+    compute_daily_equity,
+    compute_realized_drawdown_pct,
     compute_positions,
     compute_stats,
     match_fifo,
+    max_drawdown_from_equity,
 )
 from performance import TRADING_RULES
 from sop_decision import RULES, classify_final
@@ -267,6 +269,79 @@ def _adj_factor(df_day_slice) -> float:
     return float(value) if pd.notna(value) and value else 1.0
 
 
+def _replay(dates, signals_for, price_lookup, account, initial_capital: float,
+             costs: dict, universe_version: str = "") -> dict:
+    """逐日回放：①算當下淨值 ②取這天的訊號 ③下單 ④**只用「到今天為止」的
+    交易日**去試成交 ⑤成交當天入帳 ⑥記下當天收盤後的淨值快照。
+
+    為什麼成交日要夾在今天以內：fill_rules 的順延策略會往後掃交易日清單，
+    把整份清單餵進去的話，漲停鎖住的買單會回傳一個**未來**的 fill_date，
+    而呼叫端當場就扣現金、算進持倉——訊號日的淨值、單檔部位上限、FIFO 配對
+    全都含了一筆還沒發生的成交。改成每天只給 dates[:i+1]，成交日就不可能
+    晚於今天；沒成交的單留在 pending 裡，明天帶著**同一張單**再試一次
+    （順延次數的語意不變：候選日仍是從 signal_date 起算，每天重新解析一次
+    只是把窗口放寬一天）。
+
+    淨值快照記在**當天成交之後**。記在成交之前的話整條曲線差一天，而且
+    最後一天的成交完全不算進期末淨值——每日淨值口徑的回撤（放行門檻用的
+    那個）要從這條曲線算，時點必須對。
+
+    signals_for(as_of) -> List[SignalRow]：這天各標的的判讀。判讀怎麼來
+    不是這個函式的事（run() 負責），分開才測得到回放本身。
+    """
+    cash = initial_capital
+    all_fills: list = []
+    exit_reasons: dict = {}
+    skipped_counts: dict = {}
+    daily: list = []
+    pending: list = []  # 下了還沒成交的委託，跨日帶著走
+
+    def _close(code, d):
+        """compute_daily_equity() 要的是「只回收盤價」的 lookup，跟
+        fill_rules 那個回 dict 的簽名不同（見 performance.py 的提醒）。"""
+        px = price_lookup(code, d)
+        return px["close"] if px else None
+
+    for i, as_of in enumerate(dates):
+        day = date.fromisoformat(as_of)
+        positions = compute_positions(all_fills)
+        equity = compute_daily_equity(account.account_id, initial_capital, cash,
+                                       positions, _close, day).total_equity
+
+        # 在途買單已經講好要花的錢，不能讓今天的新單再用一次（兩張都成交時
+        # 現金會變負）。用當天收盤價估——那正是盤後定價模式的成交價。
+        reserved = sum((_close(o.code, as_of) or 0.0) * o.requested_shares
+                        for o in pending if o.side == "買")
+
+        plan = pe.plan_orders(day, account, equity, max(cash - reserved, 0.0),
+                               positions, signals_for(as_of),
+                               universe_version=universe_version,
+                               position_stops=_position_stops(all_fills, positions),
+                               pending_codes={o.code for o in pending})
+        for sk in plan.skipped:
+            key = sk["binding_constraint"]
+            skipped_counts[key] = skipped_counts.get(key, 0) + 1
+
+        orders = pending + plan.orders
+        fills = pe.execute_orders(orders, [date.fromisoformat(d) for d in dates[:i + 1]],
+                                   price_lookup, costs=costs)
+        for f in fills:
+            gross = f.price * f.shares
+            cash += (-gross - f.fee) if f.side == "買" else (gross - f.fee - f.tax)
+            if f.side == "賣":
+                exit_reasons[f.exit_reason] = exit_reasons.get(f.exit_reason, 0) + 1
+        all_fills.extend(fills)
+        # deferred＝還在等（跌停/漲停/當天沒價），明天再試；cancelled＝買單
+        # 順延次數用完，丟掉不再追
+        pending = [o for o in orders if o.status == "deferred"]
+
+        daily.append(compute_daily_equity(account.account_id, initial_capital, cash,
+                                           compute_positions(all_fills), _close, day))
+
+    return {"fills": all_fills, "daily": daily, "cash": cash,
+            "exit_reasons": exit_reasons, "skipped": skipped_counts}
+
+
 def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage_pct: float,
         initial_capital: float, signal_price: str = "adjusted",
         measure_basis_diff: bool = False, universe: str = "core",
@@ -322,21 +397,12 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
                        initial_capital=initial_capital)
     costs = {**COSTS, "slippage": {**COSTS.get("slippage", {}), "pct": slippage_pct}}
 
-    cash = initial_capital
-    all_fills: list = []
-    exit_reasons: dict = {}
-    equity_curve = []
-    skipped_counts: dict = {}
     data_gaps = 0
 
-    for as_of in dates:
-        positions = compute_positions(all_fills)
-        held_value = 0.0
-        for p in positions:
-            px = price_lookup(p.code, as_of)
-            held_value += (px["close"] if px else p.avg_cost) * p.shares
-        equity = cash + held_value
-
+    def _signals_for(as_of: str) -> list:
+        """某一天所有標的的判讀 → SignalRow。逐日回放本身在 _replay()，
+        這個 callback 只負責「這天的訊號長什麼樣」。"""
+        nonlocal data_gaps, basis_same, basis_diff
         signals = []
         for code, info in loaded.items():
             try:
@@ -383,24 +449,14 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
                 avg_trade_value_20d=_avg_trade_value(price_tables, code, as_of),
                 entry_reason_detail=result["最終建議"],
             ))
+        return signals
 
-        plan = pe.plan_orders(date.fromisoformat(as_of), account, equity, cash,
-                               positions, signals,
-                               universe_version=_universe_version(mode, universe),
-                               position_stops=_position_stops(all_fills, positions))
-        for s in plan.skipped:
-            key = s["binding_constraint"]
-            skipped_counts[key] = skipped_counts.get(key, 0) + 1
-
-        fills = pe.execute_orders(plan.orders, [date.fromisoformat(d) for d in dates],
-                                   price_lookup, costs=costs)
-        for f in fills:
-            gross = f.price * f.shares
-            cash += (-gross - f.fee) if f.side == "買" else (gross - f.fee - f.tax)
-            if f.side == "賣":
-                exit_reasons[f.exit_reason] = exit_reasons.get(f.exit_reason, 0) + 1
-        all_fills.extend(fills)
-        equity_curve.append((as_of, equity))
+    replayed = _replay(dates, _signals_for, price_lookup, account, initial_capital, costs,
+                        universe_version=_universe_version(mode, universe))
+    all_fills = replayed["fills"]
+    exit_reasons = replayed["exit_reasons"]
+    skipped_counts = replayed["skipped"]
+    equity_curve = [(d.equity_date.isoformat(), d.total_equity) for d in replayed["daily"]]
 
     closed = match_fifo(all_fills)
     stats = compute_stats(closed)
@@ -440,7 +496,10 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
     gate = check_live_trading_gate(
         stats, initial_capital,
         portfolio_return=portfolio_return,
-        benchmark_return=comparison["benchmark_return"])
+        benchmark_return=comparison["benchmark_return"],
+        # 回撤門檻吃每日淨值（含未實現損益）。已實現口徑只在平倉那天才有點，
+        # 抱著部位帳面虧多少完全看不到——那正是門檻最該看到的那一段。
+        equity_curve=equity_curve)
     return {
         "mode": mode, "stop_scenario": stop_scenario, "slippage_pct": slippage_pct,
         "initial_capital": initial_capital,
@@ -518,12 +577,20 @@ def _print_summary(r: dict) -> None:
     print("-" * 72)
     print(f"成交筆數 {len(r['fills'])}　已平倉交易 {s.total_trades} 筆")
     print(f"勝率 {s.win_rate:.1%}　期望值 {s.expectancy:,.0f} 元　"
-          f"獲利因子 {s.profit_factor if s.profit_factor is None else round(s.profit_factor, 2)}")
+          f"盈虧比 {s.payoff_ratio if s.payoff_ratio is None else round(s.payoff_ratio, 2)}"
+          "（平均獲利÷平均虧損）")
     avg_r = "—" if s.avg_r_multiple is None else f"{s.avg_r_multiple:+.2f}"
     print(f"平均R倍數 {avg_r}（{s.trades_with_r}/{s.total_trades} 筆有停損價）")
-    dd = compute_max_drawdown_pct(s, r["initial_capital"])
-    dd_text = f"（占初始資金 {dd:.2%}）" if dd is not None else ""
-    print(f"最大回撤 {s.max_drawdown:,.0f} 元{dd_text}")
+    eq_dd = max_drawdown_from_equity(r["equity_curve"])
+    if eq_dd.pct is None:
+        print("最大回撤（每日淨值）：沒有淨值曲線，算不出來")
+    else:
+        print(f"最大回撤（每日淨值，含未實現）{eq_dd.amount:,.0f} 元"
+              f"＝占峰值 {eq_dd.pct:.2%}（{eq_dd.peak_date} 峰 → {eq_dd.trough_date} 谷）")
+    realized_dd = compute_realized_drawdown_pct(s, r["initial_capital"])
+    realized_text = f"（占初始資金 {realized_dd:.2%}）" if realized_dd is not None else ""
+    print(f"　　　　已實現口徑 {s.max_drawdown:,.0f} 元{realized_text}"
+          "——只在平倉那天有點，抱著虧看不到，另列對照用")
     print(f"期末淨值 {r['final_equity']:,.0f} 元"
           f"（帳戶報酬率 {r['final_equity'] / r['initial_capital'] - 1:+.2%}，"
           "分母是初始資金、含閒置現金）")

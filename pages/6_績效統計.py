@@ -27,9 +27,10 @@ from ledger_store import get_ledger_store, get_secret, require_pin
 from performance import (
     check_live_trading_gate,
     compare_to_benchmark,
-    compute_max_drawdown_pct,
+    compute_realized_drawdown_pct,
     compute_stats,
     match_fifo,
+    max_drawdown_from_equity,
 )
 
 st.set_page_config(page_title="績效統計", layout="wide", page_icon="📊")
@@ -109,6 +110,15 @@ def _render_account(account_id: str) -> None:
         st.info("這個帳戶目前沒有任何成交紀錄。")
         return
 
+    # 每日淨值（現金＋持倉市值，含未實現損益）：回撤門檻與上半部的回撤卡片
+    # 都用這條曲線，上下兩處才是同一個口徑。上線日之後才算（跟已平倉口徑
+    # 同一個起點）。
+    daily_equity = [d for d in store.list_daily_equity(account_id=account_id)
+                    if not account.go_live_date or d.equity_date >= account.go_live_date]
+    equity_curve = [(d.equity_date, d.total_equity)
+                    for d in sorted(daily_equity, key=lambda d: d.equity_date)]
+    equity_dd = max_drawdown_from_equity(equity_curve)
+
     closed_all = match_fifo(fills)
     if account.go_live_date:
         closed_all = [t for t in closed_all if t.entry_date >= account.go_live_date]
@@ -129,7 +139,8 @@ def _render_account(account_id: str) -> None:
         col1, col2, col3, col4 = st.columns(4)
         col1.metric("總交易筆數", stats.total_trades)
         col2.metric("勝率", f"{stats.win_rate:.1%}")
-        col3.metric("盈虧比", f"{stats.profit_factor:.2f}" if stats.profit_factor is not None else "—")
+        col3.metric("盈虧比", f"{stats.payoff_ratio:.2f}" if stats.payoff_ratio is not None else "—",
+                    help="平均獲利÷平均虧損。不是獲利因子（總獲利÷總虧損），那是另一個指標")
         col4.metric("每筆期望值", f"{stats.expectancy:,.0f}")
 
         col5, col6, col7, col8 = st.columns(4)
@@ -143,14 +154,22 @@ def _render_account(account_id: str) -> None:
         col8.metric("平均持有天數", f"{stats.avg_holding_days:.1f}")
 
         col_dd1, col_dd2 = st.columns(2)
-        col_dd1.metric("最大回撤（元）", f"{stats.max_drawdown:,.0f}")
-        dd_pct = compute_max_drawdown_pct(stats, account.initial_capital)
+        col_dd1.metric(
+            "最大回撤（每日淨值，占峰值）",
+            "—" if equity_dd.pct is None else f"{equity_dd.pct:.1%}",
+            help="現金＋持倉市值（含未實現損益）的每日淨值曲線上，任一峰值到之後谷底的"
+                 "最大比例跌幅。下方「放行實單標準」用的就是這個口徑與這條曲線，"
+                 "不受上方來源/處置股/滑價篩選影響（那些只影響已平倉口徑）。"
+                 "需要 daily_equity 每日淨值紀錄；沒有紀錄時顯示「—」。",
+        )
+        realized_dd_pct = compute_realized_drawdown_pct(stats, account.initial_capital)
         col_dd2.metric(
-            "最大回撤（占帳戶淨值）",
-            "—" if dd_pct is None else f"{dd_pct:.1%}",
-            help="跟下方「放行實單標準」面板的最大回撤同一套公式(金額÷帳戶初始本金)，"
-                 "但這裡納入的交易筆數依上方來源篩選；放行標準固定只用system單計算，兩者"
-                 "篩選條件不同時數字不會一樣。",
+            "最大回撤（已實現口徑）",
+            "—" if realized_dd_pct is None else f"{realized_dd_pct:.1%}",
+            help="已平倉損益曲線的最大回落金額÷帳戶初始本金，另列對照用、不是放行依據。"
+                 "⚠️ 這個口徑系統性低估：曲線只在平倉那天才有點，部位抱著帳面虧30%不平倉"
+                 "的話它是0。這裡納入的交易筆數依上方來源篩選。"
+                 f"（金額 {stats.max_drawdown:,.0f} 元）",
         )
 
         if stats.equity_curve:
@@ -197,6 +216,7 @@ def _render_account(account_id: str) -> None:
         gate_stats, base_equity=account.initial_capital,
         portfolio_return=gate_comparison["portfolio_return"],
         benchmark_return=gate_comparison["benchmark_return"],
+        equity_curve=equity_curve,
     )
     status_display = {"達標": "✅ 達標", "未達標": "❌ 未達標", "資料不足": "ℹ️ 資料不足"}
     (st.success if gate.status == "達標" else st.info if gate.status == "資料不足" else st.warning)(
@@ -208,9 +228,14 @@ def _render_account(account_id: str) -> None:
         "—" if gate.beats_benchmark is None else ("是" if gate.beats_benchmark else "否"),
     )
     col_g2.metric(
-        "最大回撤",
+        "最大回撤（每日淨值）",
         "—" if gate.max_drawdown_pct is None else f"{gate.max_drawdown_pct:.1%}",
-        help="門檻：≤15%",
+        help="門檻：≤15%（占峰值）。用每日淨值曲線算，含未實現損益。"
+             + ("" if gate.max_drawdown_pct is not None else
+                 "目前顯示「—」是因為這個帳戶還沒有 daily_equity 每日淨值紀錄"
+                 "（自動引擎還沒接）：沒有紀錄時不退回已實現口徑，那個口徑系統性低估，"
+                 "會讓門檻看起來有在守、實際上守的是一個假的數字。")
+             + f"　已實現口徑另列：{'—' if gate.realized_drawdown_pct is None else format(gate.realized_drawdown_pct, '.1%')}",
     )
     col_g3.metric(
         "交易筆數（system單）",

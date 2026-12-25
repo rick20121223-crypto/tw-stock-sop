@@ -15,7 +15,8 @@ from performance import (
     check_live_trading_gate,
     compare_to_benchmark,
     compute_daily_equity,
-    compute_max_drawdown_pct,
+    compute_realized_drawdown_pct,
+    max_drawdown_from_equity,
     compute_pending_dividend_cash,
     compute_positions,
     compute_stats,
@@ -33,10 +34,16 @@ def _gate_rules(min_trade_count=30, max_drawdown_pct=0.15, require_beat_benchmar
     }
 
 
+def _gate_curve(drawdown_pct):
+    """放行門檻的回撤改吃每日淨值曲線，這裡造一條「從100萬回落指定比例」的曲線。"""
+    return [(date(2026, 1, 2), 1_000_000.0),
+            (date(2026, 1, 3), 1_000_000.0 * (1 - drawdown_pct))]
+
+
 def _stats(total_trades=30, max_drawdown=100_000.0):
     return PerformanceStats(
         total_trades=total_trades, win_rate=0.6, avg_win=10_000.0, avg_loss=-5_000.0,
-        profit_factor=2.0, expectancy=3_000.0, avg_r_multiple=1.2, trades_with_r=total_trades,
+        payoff_ratio=2.0, expectancy=3_000.0, avg_r_multiple=1.2, trades_with_r=total_trades,
         equity_curve=[], max_drawdown=max_drawdown, avg_holding_days=10.0,
     )
 
@@ -443,7 +450,7 @@ class TestComputeStats(unittest.TestCase):
         self.assertAlmostEqual(stats.win_rate, 2 / 3)
         self.assertAlmostEqual(stats.avg_win, (8369 + 8966) / 2)
         self.assertAlmostEqual(stats.avg_loss, -11542)
-        self.assertAlmostEqual(stats.profit_factor, 8667.5 / 11542)
+        self.assertAlmostEqual(stats.payoff_ratio, 8667.5 / 11542)
         self.assertAlmostEqual(stats.expectancy, (2 / 3) * 8667.5 + (1 / 3) * (-11542))
         self.assertEqual(stats.trades_with_r, 2)
         self.assertAlmostEqual(stats.avg_r_multiple, (1.3948333333333334 - 1.9236666666666666) / 2)
@@ -462,7 +469,7 @@ class TestComputeStats(unittest.TestCase):
         stats = compute_stats([])
         self.assertEqual(stats.total_trades, 0)
         self.assertEqual(stats.win_rate, 0.0)
-        self.assertIsNone(stats.profit_factor)
+        self.assertIsNone(stats.payoff_ratio)
         self.assertIsNone(stats.avg_r_multiple)
         self.assertEqual(stats.equity_curve, [])
 
@@ -566,38 +573,40 @@ class TestComputeDailyEquity(unittest.TestCase):
         self.assertEqual(result.cumulative_pnl, 0.0)
 
 
-class TestComputeMaxDrawdownPct(unittest.TestCase):
-    """績效統計頁上半部統計卡片的「最大回撤（占帳戶淨值）」跟下方放行
-    實單標準面板共用這個函式，這裡確認兩處數字對得起來、口徑一致。"""
+class TestComputeRealizedDrawdownPct(unittest.TestCase):
+    """已實現口徑（平倉損益曲線÷初始資金）。放行門檻已經改吃每日淨值口徑，
+    這個數字留著另列對照，頁面與門檻面板共用同一個函式算它。"""
 
     def test_divides_by_base_equity(self):
         stats = _stats(max_drawdown=150_000.0)
-        pct = compute_max_drawdown_pct(stats, base_equity=1_000_000.0)
+        pct = compute_realized_drawdown_pct(stats, base_equity=1_000_000.0)
         self.assertAlmostEqual(pct, 0.15)
 
-    def test_matches_check_live_trading_gate_result(self):
-        """同一組輸入丟進compute_max_drawdown_pct()跟check_live_trading_gate()，
-        兩邊算出來的max_drawdown_pct要完全一樣——這就是避免頁面上下兩個
-        「最大回撤」數字對不起來的那個保證。"""
+    def test_matches_the_gate_panel_realized_number(self):
+        """同一組輸入丟進compute_realized_drawdown_pct()跟check_live_trading_gate()，
+        兩邊的**已實現口徑**要完全一樣——這就是避免頁面上下兩個「最大回撤
+        （已實現口徑）」對不起來的那個保證。門檻判斷用的是另一個口徑
+        （每日淨值），兩者刻意是不同的數字。"""
         stats = _stats(total_trades=30, max_drawdown=100_000.0)
-        direct_pct = compute_max_drawdown_pct(stats, base_equity=1_000_000.0)
+        direct_pct = compute_realized_drawdown_pct(stats, base_equity=1_000_000.0)
         gate = check_live_trading_gate(
             stats, base_equity=1_000_000.0, portfolio_return=0.12, benchmark_return=0.05,
-            rules=_gate_rules(),
+            equity_curve=_gate_curve(0.20), rules=_gate_rules(),
         )
-        self.assertEqual(direct_pct, gate.max_drawdown_pct)
+        self.assertEqual(direct_pct, gate.realized_drawdown_pct)
+        self.assertAlmostEqual(gate.max_drawdown_pct, 0.20)
 
     def test_zero_base_equity_returns_none(self):
         stats = _stats(max_drawdown=100_000.0)
-        self.assertIsNone(compute_max_drawdown_pct(stats, base_equity=0.0))
+        self.assertIsNone(compute_realized_drawdown_pct(stats, base_equity=0.0))
 
 
 class TestCheckLiveTradingGate(unittest.TestCase):
     def test_all_three_conditions_pass(self):
-        stats = _stats(total_trades=30, max_drawdown=100_000.0)  # 10% of 1,000,000 base_equity
+        stats = _stats(total_trades=30, max_drawdown=100_000.0)
         result = check_live_trading_gate(
             stats, base_equity=1_000_000.0, portfolio_return=0.12, benchmark_return=0.05,
-            rules=_gate_rules(),
+            equity_curve=_gate_curve(0.10), rules=_gate_rules(),
         )
         self.assertTrue(result.passed)
         self.assertEqual(result.status, "達標")
@@ -610,7 +619,7 @@ class TestCheckLiveTradingGate(unittest.TestCase):
         stats = _stats(total_trades=10, max_drawdown=100_000.0)
         result = check_live_trading_gate(
             stats, base_equity=1_000_000.0, portfolio_return=0.12, benchmark_return=0.05,
-            rules=_gate_rules(),
+            equity_curve=_gate_curve(0.10), rules=_gate_rules(),
         )
         self.assertFalse(result.passed)
         self.assertEqual(result.status, "資料不足")
@@ -623,15 +632,15 @@ class TestCheckLiveTradingGate(unittest.TestCase):
         stats = _stats(total_trades=5, max_drawdown=200_000.0)
         result = check_live_trading_gate(
             stats, base_equity=1_000_000.0, portfolio_return=0.12, benchmark_return=0.05,
-            rules=_gate_rules(),
+            equity_curve=_gate_curve(0.20), rules=_gate_rules(),
         )
         self.assertEqual(result.status, "資料不足")
 
     def test_fails_on_drawdown(self):
-        stats = _stats(total_trades=30, max_drawdown=200_000.0)  # 20% > 15%門檻
+        stats = _stats(total_trades=30, max_drawdown=200_000.0)
         result = check_live_trading_gate(
             stats, base_equity=1_000_000.0, portfolio_return=0.12, benchmark_return=0.05,
-            rules=_gate_rules(),
+            equity_curve=_gate_curve(0.20), rules=_gate_rules(),  # 20% > 15%門檻
         )
         self.assertFalse(result.passed)
         self.assertEqual(result.status, "未達標")
@@ -642,7 +651,7 @@ class TestCheckLiveTradingGate(unittest.TestCase):
         stats = _stats(total_trades=30, max_drawdown=100_000.0)
         result = check_live_trading_gate(
             stats, base_equity=1_000_000.0, portfolio_return=0.03, benchmark_return=0.05,
-            rules=_gate_rules(),
+            equity_curve=_gate_curve(0.10), rules=_gate_rules(),
         )
         self.assertFalse(result.passed)
         self.assertFalse(result.beats_benchmark)
@@ -651,7 +660,7 @@ class TestCheckLiveTradingGate(unittest.TestCase):
         stats = _stats(total_trades=30, max_drawdown=100_000.0)
         result = check_live_trading_gate(
             stats, base_equity=1_000_000.0, portfolio_return=None, benchmark_return=None,
-            rules=_gate_rules(),
+            equity_curve=_gate_curve(0.10), rules=_gate_rules(),
         )
         self.assertFalse(result.passed)
         self.assertIsNone(result.beats_benchmark)
@@ -660,10 +669,129 @@ class TestCheckLiveTradingGate(unittest.TestCase):
         stats = _stats(total_trades=30, max_drawdown=100_000.0)
         result = check_live_trading_gate(
             stats, base_equity=1_000_000.0, portfolio_return=0.03, benchmark_return=0.05,
-            rules=_gate_rules(require_beat_benchmark=False),
+            equity_curve=_gate_curve(0.10), rules=_gate_rules(require_beat_benchmark=False),
         )
         self.assertTrue(result.passed)
         self.assertFalse(result.beats_benchmark)  # 數值仍然如實回報，只是不列入passed判斷
+
+
+class TestPayoffRatio(unittest.TestCase):
+    """口徑釘死：盈虧比＝平均獲利÷平均虧損，不是獲利因子（總獲利÷總虧損）。
+    這個案例下兩者會給不同答案，公式被偷換掉就會紅。"""
+
+    def _trade(self, net_pnl, exit_date):
+        return ClosedTrade(
+            account_id="A", code="2330", entry_date=date(2026, 1, 2), exit_date=exit_date,
+            shares=1000, avg_entry_price=100.0, avg_exit_price=100.0,
+            buy_cost=0.0, sell_cost=0.0, gross_pnl=net_pnl, net_pnl=net_pnl,
+            r_multiple=None, is_day_trade=False, source="system", holding_days=5,
+            is_disposition=False, slippage_cost=0.0,
+        )
+
+    def test_payoff_ratio_is_average_win_over_average_loss(self):
+        trades = [self._trade(1_000, date(2026, 1, 10)),
+                  self._trade(1_000, date(2026, 2, 10)),
+                  self._trade(-5_000, date(2026, 3, 10))]
+        stats = compute_stats(trades)
+
+        self.assertAlmostEqual(stats.payoff_ratio, 1_000 / 5_000)
+        # 獲利因子（總獲利÷總虧損）會是 2000/5000=0.4，刻意不是這個數字
+        self.assertNotAlmostEqual(stats.payoff_ratio, 2_000 / 5_000)
+
+
+class TestMaxDrawdownFromEquity(unittest.TestCase):
+    """每日淨值口徑的回撤。已實現口徑（compute_stats的累積損益曲線）只在
+    平倉那天才有點，抱著部位帳面虧多少完全看不到——這是放行門檻最需要
+    看到的那一段。"""
+
+    def test_unrealized_drawdown_is_invisible_to_the_realized_curve(self):
+        """同一段期間：沒有任何平倉交易 → 已實現口徑回撤是0；每日淨值
+        口徑要抓到 120萬→108萬 那10%。"""
+        realized = compute_stats([])
+        self.assertEqual(realized.max_drawdown, 0.0)
+
+        curve = [(date(2026, 1, 2), 1_000_000.0),
+                 (date(2026, 1, 3), 1_200_000.0),
+                 (date(2026, 1, 4), 1_080_000.0)]
+        dd = max_drawdown_from_equity(curve)
+
+        self.assertAlmostEqual(dd.amount, 120_000.0)
+        self.assertAlmostEqual(dd.pct, 0.10)
+        self.assertEqual(dd.peak_date, date(2026, 1, 3))
+        self.assertEqual(dd.trough_date, date(2026, 1, 4))
+
+    def test_pct_is_relative_to_the_peak_not_the_initial_capital(self):
+        """200萬跌到150萬是25%（占峰值），不是50萬÷100萬初始資金的50%。"""
+        curve = [(date(2026, 1, 2), 1_000_000.0),
+                 (date(2026, 1, 3), 2_000_000.0),
+                 (date(2026, 1, 4), 1_500_000.0)]
+        dd = max_drawdown_from_equity(curve)
+
+        self.assertAlmostEqual(dd.pct, 0.25)
+
+    def test_the_deepest_percentage_wins_not_the_biggest_amount(self):
+        """金額最大的那段跟比例最深的那段不是同一段時，回報比例最深的
+        ——「最大回撤」講的是比例。"""
+        curve = [(date(2026, 1, 2), 1_000_000.0),
+                 (date(2026, 1, 3), 600_000.0),    # -40%，金額 40萬
+                 (date(2026, 1, 4), 2_000_000.0),
+                 (date(2026, 1, 5), 1_500_000.0)]  # -25%，金額 50萬
+        dd = max_drawdown_from_equity(curve)
+
+        self.assertAlmostEqual(dd.pct, 0.40)
+        self.assertAlmostEqual(dd.amount, 400_000.0)
+
+    def test_a_curve_that_only_goes_up_has_no_drawdown(self):
+        curve = [(date(2026, 1, 2), 1_000_000.0), (date(2026, 1, 3), 1_100_000.0)]
+        dd = max_drawdown_from_equity(curve)
+        self.assertEqual(dd.amount, 0.0)
+        self.assertEqual(dd.pct, 0.0)
+
+    def test_empty_curve_cannot_produce_a_percentage(self):
+        dd = max_drawdown_from_equity([])
+        self.assertIsNone(dd.pct)
+        self.assertEqual(dd.amount, 0.0)
+
+
+class TestGateUsesDailyEquity(unittest.TestCase):
+    def test_gate_fails_on_unrealized_drawdown_the_realized_curve_cannot_see(self):
+        """已實現口徑 0%（還沒平倉），每日淨值口徑 20% → 門檻必須不過。
+        這就是這次改口徑要擋住的那種情形。"""
+        stats = _stats(total_trades=30, max_drawdown=0.0)
+        curve = [(date(2026, 1, 2), 1_000_000.0), (date(2026, 1, 3), 800_000.0)]
+        result = check_live_trading_gate(
+            stats, base_equity=1_000_000.0, portfolio_return=0.12, benchmark_return=0.05,
+            equity_curve=curve, rules=_gate_rules(),
+        )
+
+        self.assertFalse(result.max_drawdown_ok)
+        self.assertAlmostEqual(result.max_drawdown_pct, 0.20)
+        self.assertEqual(result.status, "未達標")
+
+    def test_realized_drawdown_is_still_reported_separately(self):
+        """舊口徑不是刪掉，是另列——兩個數字並存才看得出差多少。"""
+        stats = _stats(total_trades=30, max_drawdown=50_000.0)
+        curve = [(date(2026, 1, 2), 1_000_000.0), (date(2026, 1, 3), 800_000.0)]
+        result = check_live_trading_gate(
+            stats, base_equity=1_000_000.0, portfolio_return=0.12, benchmark_return=0.05,
+            equity_curve=curve, rules=_gate_rules(),
+        )
+
+        self.assertAlmostEqual(result.max_drawdown_pct, 0.20)       # 每日淨值口徑
+        self.assertAlmostEqual(result.realized_drawdown_pct, 0.05)  # 已實現÷初始資金
+
+    def test_without_a_daily_equity_curve_the_drawdown_cannot_be_confirmed(self):
+        """沒有每日淨值紀錄時不退回舊口徑——那會讓門檻看起來有在守、
+        實際上守的是一個系統性低估的數字。寧可說算不出來。"""
+        stats = _stats(total_trades=30, max_drawdown=0.0)
+        result = check_live_trading_gate(
+            stats, base_equity=1_000_000.0, portfolio_return=0.12, benchmark_return=0.05,
+            equity_curve=None, rules=_gate_rules(),
+        )
+
+        self.assertIsNone(result.max_drawdown_pct)
+        self.assertFalse(result.max_drawdown_ok)
+        self.assertFalse(result.passed)
 
 
 if __name__ == "__main__":
