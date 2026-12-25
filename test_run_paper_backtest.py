@@ -99,8 +99,8 @@ def test_benchmark_series_are_date_price_tuples(monkeypatch):
     import backtest.data_fetch as data_fetch
 
     df = pd.DataFrame({"date": ["2026-12-17", "2026-12-18"], "close": [100.0, 110.0]})
+    monkeypatch.setattr(data_fetch, "fetch_continuity_adjusted_daily", lambda *a, **k: df)
     monkeypatch.setattr(data_fetch, "fetch_total_return_daily", lambda *a, **k: df)
-    monkeypatch.setattr(data_fetch, "fetch_raw_daily", lambda *a, **k: df)
 
     out = rpb._benchmark_prices("", "2026-01-01", "2026-12-18")
     for key in ("total_return", "price_only"):
@@ -116,7 +116,7 @@ def test_benchmark_uses_total_return_for_the_gate(monkeypatch):
     total_return = pd.DataFrame({"date": ["2026-01-02", "2026-12-18"], "close": [100.0, 130.0]})
     price_only = pd.DataFrame({"date": ["2026-01-02", "2026-12-18"], "close": [100.0, 120.0]})
     monkeypatch.setattr(data_fetch, "fetch_total_return_daily", lambda *a, **k: total_return)
-    monkeypatch.setattr(data_fetch, "fetch_raw_daily", lambda *a, **k: price_only)
+    monkeypatch.setattr(data_fetch, "fetch_continuity_adjusted_daily", lambda *a, **k: price_only)
 
     out = rpb._benchmark_prices("", "2026-01-01", "2026-12-18")
     assert out["total_return"][-1][1] > out["price_only"][-1][1], (
@@ -130,7 +130,7 @@ def test_benchmark_handles_missing_data(monkeypatch):
 
     empty = pd.DataFrame(columns=["date", "close"])
     monkeypatch.setattr(data_fetch, "fetch_total_return_daily", lambda *a, **k: empty)
-    monkeypatch.setattr(data_fetch, "fetch_raw_daily", lambda *a, **k: empty)
+    monkeypatch.setattr(data_fetch, "fetch_continuity_adjusted_daily", lambda *a, **k: empty)
 
     out = rpb._benchmark_prices("", "2026-01-01", "2026-12-18")
     assert out == {"total_return": [], "price_only": []}

@@ -212,14 +212,18 @@ def _benchmark_prices(api_token, fetch_start, end_date) -> dict:
     含息（總報酬）才是「不選股、就買0050」真正會拿到的報酬——除息日的向下
     缺口用 fetch_total_return_daily() 補回來（那個函式的 docstring 明寫它只
     用於這種對照，不是個股訊號用的還原股價）。純價格那份只是給你對照看
-    「其中有多少是配息貢獻的」。
+    「其中有多少是配息貢獻的」，所以不含息，但**一樣要做分割/減資的單位
+    換算**（fetch_continuity_adjusted_daily）——0050 跨過 2025-06-18 的 1:4
+    分割，不換算的話那欄會是 -19.41%，印在含息 +258% 旁邊剛好是「照字面看
+    就會錯」的數字。
 
     ⚠️ 這個比較**對策略不利**，而且是刻意的：回測這邊的部位不會收到股利
     （performance.compute_pending_dividend_cash() 還沒接進引擎），卻要跟
     一個含息的0050比。放行門檻寧可保守——打不贏一個被高估的對手，不代表
     真的打不贏；打得贏才有意義。
     """
-    from backtest.data_fetch import fetch_raw_daily, fetch_total_return_daily
+    from backtest.data_fetch import (fetch_continuity_adjusted_daily,
+                                     fetch_total_return_daily)
 
     def _series(df):
         if df.empty:
@@ -230,7 +234,7 @@ def _benchmark_prices(api_token, fetch_start, end_date) -> dict:
     return {
         "total_return": _series(fetch_total_return_daily(
             BENCHMARK_CODE, "TW", fetch_start, end_date, api_token)),
-        "price_only": _series(fetch_raw_daily(
+        "price_only": _series(fetch_continuity_adjusted_daily(
             BENCHMARK_CODE, "TW", fetch_start, end_date, api_token)),
     }
 

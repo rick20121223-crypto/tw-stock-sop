@@ -174,6 +174,41 @@ class TestBackAdjustmentAcrossSplit(unittest.TestCase):
         self.assertAlmostEqual(out.loc[1, "close"], 14.57, places=6)
 
 
+class TestContinuityOnlyAdjustment(unittest.TestCase):
+    """「純價格」對照序列：要做分割/減資的單位換算，但**不**做股利還原。
+
+    報告裡「同期0050含息 +258%（純價格 X%）」的那個 X：它的用途是讓人看出
+    「這段報酬裡有多少是配息貢獻的」，所以不能含息。但它一樣跨過 2025-06-18
+    的 1:4 分割——不做單位換算的話那欄會是 -19.41%，印在 +258% 旁邊剛好是
+    舊報告警告過的「照字面看就會錯」。"""
+
+    def test_split_is_converted_but_dividends_are_not_added_back(self):
+        df = _ohlc(["2025-06-10", "2025-06-18", "2025-07-01"], [188.65, 47.57, 46.62])
+        dividends = pd.DataFrame({"date": ["2025-07-01"], "ratio": [0.98]})
+        splits = pd.DataFrame({"date": ["2025-06-18"], "ratio": [47.16 / 188.65]})
+
+        out = apply_back_adjustment(df, splits)
+
+        # 分割做了單位換算
+        self.assertAlmostEqual(out.loc[0, "close"], 47.16, places=6)
+        # 除息的向下缺口**留著**（沒有把股利加回去），這正是「純價格」的定義
+        self.assertAlmostEqual(out.loc[2, "close"], 46.62, places=6)
+        del dividends  # 刻意沒用到：純價格序列不吃除權息事件
+
+    def test_price_only_return_across_the_split_is_not_minus_75_percent(self):
+        """0050 實際數字的縮影：110.75 → 89.25 跨過 1:4 分割。
+        不換算是 -19.41%（錯），換算後約 +222%（對）。"""
+        df = _ohlc(["2023-01-03", "2025-06-18", "2026-12-24"],
+                    [110.75, 47.57, 89.25])
+        splits = pd.DataFrame({"date": ["2025-06-18"], "ratio": [47.16 / 188.65]})
+
+        out = apply_back_adjustment(df, splits)
+        ret = out.loc[2, "close"] / out.loc[0, "close"] - 1
+
+        self.assertGreater(ret, 2.0)
+        self.assertAlmostEqual(ret, 89.25 / (110.75 * 47.16 / 188.65) - 1, places=6)
+
+
 class TestTotalReturnAcrossSplit(unittest.TestCase):
     """含息序列：股利往後補回來，分割/減資只往前做單位換算。"""
 

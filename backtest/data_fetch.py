@@ -188,6 +188,25 @@ def fetch_adjusted_daily(code: str, market: str, start_date: str, end_date: str,
     return apply_back_adjustment(df_raw, events)
 
 
+def fetch_continuity_adjusted_daily(code: str, market: str, start_date: str, end_date: str,
+                                     api_token: str = "") -> pd.DataFrame:
+    """「純價格」對照序列：只做分割/減資的單位換算，**不**把股利加回去。
+
+    用途是報告裡「同期0050含息 +258%（純價格 X%）」的那個 X——讓人看出這段
+    報酬有多少是配息貢獻的，所以刻意不含息。但它一樣會跨過分割：不換算的話
+    0050 這欄會是 -19.41%、印在 +258% 旁邊，正好是舊報告警告過的
+    「照字面看就會錯」。換算後約 +222%，跟含息的 +258% 一起看才有意義。
+
+    （跟 fetch_adjusted_daily 的差別只有「不吃除權息事件」；跟
+    fetch_raw_daily 的差別是「做了分割/減資換算」。成交與損益一律用
+    fetch_raw_daily 的未還原價，不是這一份。）"""
+    df_raw = fetch_raw_daily(code, market, start_date, end_date, api_token)
+    if df_raw.empty or market != "TW":
+        return df_raw
+    return apply_back_adjustment(
+        df_raw, fetch_continuity_events(code, start_date, end_date, api_token))
+
+
 def apply_total_return_adjustment(df_raw: pd.DataFrame, events: pd.DataFrame,
                                    continuity_events: Optional[pd.DataFrame] = None) -> pd.DataFrame:
     """跟apply_back_adjustment()用同一組除權息比例資料(ratio=after_price/
