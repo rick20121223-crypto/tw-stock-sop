@@ -23,6 +23,11 @@
                ⚠️ 股票池是在**起日**決定的、整段不換股。真實操作會定期換股，
                這裡不模擬——所以它解掉的是「挑股票的存活者偏誤」，沒解掉
                「池子本身隨時間漂移」。
+               名單存檔在 data/backtest_universe_liquidity_top{N}_{起日}.csv
+               並進版控，重跑**一律讀那一份**，不會重建（要重建得明確下
+               --rebuild-universe-snapshot）。2026-12-25 之前沒有這份檔案、
+               as_of 又跟著預設的 start=None 變成「今天」，等於拿當下的熱門股
+               去跑幾年前的回測——釘回起日之後 100 檔只剩 40 檔重疊。
 
 兩種模式（刻意分開、報告也分開出）：
     long_only   週+日。只需要 FinMind，可回溯數年。
@@ -51,8 +56,10 @@
      量出來，寫在報告的限制欄位，不要用猜的。
 
 已知限制（會寫進報告，不要事後才發現）：
-  - 減資不在還原範圍內：TaiwanStockDividendResult 只涵蓋除權除息。還原後仍
-    存在的單日跳空由 backtest.data_fetch.detect_price_gaps() 抓出來列限制。
+  - 還原涵蓋除權息＋分割/面額變更＋減資三種事件（2026-12-25 補上後兩種，
+    見 backtest/data_fetch.py）。三個資料集都沒涵蓋的殘餘斷層仍由
+    detect_price_gaps() 抓出來列限制。現金減資的「退還現金」那部分只當成
+    價格連續性處理、沒算成報酬，對有現金減資的個股含息報酬會略為低估。
   - 賣出減碼＝全部出場、不模擬當沖（見 paper_engine 模組 docstring）。
   - 合格性只做了流動性門檻。處置股/全額交割股/新股上市未滿N日三項沒做
     （資料來源還沒接，見 eligibility.py 開頭）。core 清單看不出差別，
@@ -96,6 +103,13 @@ from sop_decision import RULES, classify_final
 from stock_core import STOCK_NAME_MAP, unique_watchlist
 
 OUTPUT_DIR = Path(__file__).parent / "backtest" / "output" / "paper_backtest"
+SNAPSHOT_DIR = Path(__file__).parent / "data"
+
+# 回測預設起日。fetch_start 與 liquidity 股票池的 as_of **共用這一個常數**——
+# 修正前 fetch_start 寫死 "2023-01-01"、股票池 as_of 吃 `start`（預設 None →
+# 變成「今天」），兩邊會漂開，結果是拿 2026 年 12 月的熱門股去跑 2023 年起的
+# 回測（前視偏誤，方向剛好讓回測變好看）。
+DEFAULT_START = "2023-01-01"
 
 # 指標暖身：日線 MA240 要 240 個交易日，多抓一段緩衝確保回測窗口第一天就有
 # 完整的指標歷史（沿用 historical_backtest.WARMUP_CALENDAR_DAYS 的理由與值）。
@@ -130,6 +144,9 @@ def _parse_args():
     p.add_argument("--measure-price-basis-diff", action="store_true",
                     help="同一組as_of兩種價格口徑各判讀一次，量出分類不同的比例"
                           "（寫進報告限制欄位；會讓執行時間大約加倍）")
+    p.add_argument("--rebuild-universe-snapshot", action="store_true",
+                    help="重建 liquidity 股票池快照並寫進 data/（會換掉整個實驗的樣本，"
+                          "平常重跑不要下這個）")
     p.add_argument("--token", default=None, help="FinMind token（預設讀 FINMIND_TOKEN）")
     return p.parse_args()
 
@@ -373,7 +390,7 @@ def prepare_context(mode: str, api_token: str, start: str, end: str,
     fetch_start = None
     if start:
         fetch_start = (date.fromisoformat(start) - timedelta(days=WARMUP_CALENDAR_DAYS)).isoformat()
-    fetch_start = fetch_start or "2023-01-01"
+    fetch_start = fetch_start or DEFAULT_START
 
     use_adjusted = signal_price == "adjusted"
     loaded, errors = _load_all_frames(watchlist, api_token, fetch_start, end,
@@ -606,17 +623,60 @@ def _universe_version(mode: str, universe: str) -> str:
     return f"backtest:{mode}|universe:{universe}"
 
 
+def liquidity_snapshot_path(as_of: str, top_n: int) -> Path:
+    """liquidity 股票池快照的檔名。as_of 進檔名，所以換起日＝換一份檔案、
+    不會覆蓋掉別組回測用過的名單。"""
+    return SNAPSHOT_DIR / f"backtest_universe_liquidity_top{top_n}_{as_of}.csv"
+
+
+def _build_liquidity_snapshot(as_of: str, top_n: int) -> Path:
+    """打 TWSE API 建一份 liquidity 股票池快照、寫進 data/（進版控）。
+
+    只有 --rebuild-universe-snapshot 會走到這裡。平常重跑一律讀既有檔案——
+    不然「同一組 18 個情境」根本不保證跑在同一個股票池上，而且 as_of 一旦
+    沒釘好就會用今天的成交值去組幾年前的名單（修正前就是這樣）。
+    """
+    from backtest.data_fetch import _is_ordinary_stock_code, twse_avg_turnover
+
+    avg, names, used_dates = twse_avg_turnover(as_of=as_of)
+    if not used_dates:
+        raise RuntimeError(
+            f"TWSE 在 {as_of} 之前抓不到任何交易日的成交值，無法建立股票池快照")
+    # include_tpex 的那半刻意不做：TPEx 的 open API 沒有歷史日期參數，
+    # 不管 as_of 傳什麼都只回「呼叫當下」的快照，混進來就是把「現在才紅的
+    # 上櫃股」放進過去（見 build_liquidity_universe 的 include_tpex 說明）。
+    avg = avg[[c for c in avg.index if _is_ordinary_stock_code(c)]]
+    top = avg.sort_values(ascending=False).head(top_n)
+
+    path = liquidity_snapshot_path(as_of, top_n)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({
+        "code": top.index,
+        "market": "TW",
+        "name": [names.get(c, c) for c in top.index],
+        "avg_turnover": top.values,
+        "as_of": as_of,
+        "trade_dates_used": "|".join(used_dates),
+        "source": "TWSE MI_INDEX ALLBUT0999（上市，不含上櫃）",
+    }).to_csv(path, index=False, encoding="utf-8")
+    return path
+
+
 def _build_watchlist(universe: str, top_n: int, start: str) -> list:
     """回傳 [(name, code, market), ...]，market 一律 "TW"。"""
     if universe == "core":
         return [(n, c, m) for n, c, m in unique_watchlist(STOCK_NAME_MAP) if m == "TW"]
 
-    from backtest.data_fetch import build_liquidity_universe
-
-    # as_of 釘在回測起日：股票池要用「那一天看得到的成交值」決定，不是用今天的。
-    # include_tpex=False 的理由見那個函式的 docstring（TPEx 沒有歷史快照）。
-    rows = build_liquidity_universe(top_n=top_n, as_of=start, include_tpex=False)
-    return [(name, code, market) for code, market, name in rows]
+    # liquidity 一律讀版控裡的快照，**不在這裡重建**。重建要明確下
+    # --rebuild-universe-snapshot，因為那會換掉整個實驗的樣本
+    # （實測：as_of 從「今天」釘回 2023-01-03，100 檔只剩 40 檔重疊）。
+    path = liquidity_snapshot_path(start or DEFAULT_START, top_n)
+    if not path.exists():
+        raise FileNotFoundError(
+            f"找不到股票池快照 {path}。重跑必須用版控裡的同一份名單，不會自動"
+            f"重建——要建新的請下 --rebuild-universe-snapshot --start {start or DEFAULT_START}")
+    df = pd.read_csv(path, dtype={"code": str, "name": str})
+    return [(row["name"], row["code"], row["market"]) for _, row in df.iterrows()]
 
 
 def _avg_trade_value(price_tables, code, as_of):
@@ -724,6 +784,14 @@ def _write_outputs(r: dict) -> None:
 if __name__ == "__main__":
     args = _parse_args()
     token = args.token or os.environ.get("FINMIND_TOKEN", "")
+
+    if args.rebuild_universe_snapshot:
+        snapshot = _build_liquidity_snapshot(args.start or DEFAULT_START,
+                                              args.universe_top_n)
+        print(f"股票池快照已寫入 {snapshot}（請一併進版控，重跑才會用同一份）")
+        # 建快照是維護動作，不順便跑回測——換股票池就是換一個實驗，要另外
+        # 明確地下一次回測指令，不要讓它混在同一次執行裡發生。
+        raise SystemExit(0)
 
     if args.stop_scenario == "all":
         stop_scenarios = [sc for sc in STOP_SCENARIOS if sc is not None]

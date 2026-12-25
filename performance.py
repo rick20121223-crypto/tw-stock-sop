@@ -391,8 +391,20 @@ def _finalize_round_trip(account_id: str, code: str, fills: List[_Chunk]) -> Clo
                  - sum(f.shares * f.trade.price for f in buy_fills))
     net_pnl = gross_pnl - buy_cost - sell_cost
 
+    # 停損價離進場價太近的，跟「根本沒填停損價」同樣處理：r_multiple 回 None。
+    # 只擋 risk_amount 剛好為 0 是不夠的——差 1e-13 也會算出 1e14 這種數字，
+    # 一筆就能把整批的平均值毀掉（2026-12-25 回測實測：458 筆的平均 R 被單筆
+    # -3.4e14 拉到 -7.3e11）。門檻跟 position_sizing 用同一個設定值。
+    # 引擎那邊 plan_orders 已經不會開出這種單，這裡守的是手動登打的帳本資料。
     stop_losses = [f.matched_entry.planned_stop_loss for f in sell_fills]
-    if all(sl is not None for sl in stop_losses):
+    min_distance_pct = TRADING_RULES["risk_guard"]["min_stop_distance_pct"]
+    too_close = any(
+        f.matched_entry.planned_stop_loss is not None
+        and (f.matched_entry.price - f.matched_entry.planned_stop_loss)
+        < f.matched_entry.price * min_distance_pct
+        for f in sell_fills
+    )
+    if all(sl is not None for sl in stop_losses) and not too_close:
         risk_amount = sum(
             f.shares * (f.matched_entry.price - f.matched_entry.planned_stop_loss)
             for f in sell_fills

@@ -39,14 +39,15 @@ _CONSTRAINT_LABELS = {
 class PositionSizeResult:
     shares: int
     approved: bool
-    binding_constraint: Optional[str]  # "risk" / "position_cap" / "cash" / "holdings_count" / "invalid_stop_loss" / "lot_size" / None
+    binding_constraint: Optional[str]  # "risk" / "position_cap" / "cash" / "holdings_count" / "invalid_stop_loss" / "stop_too_close" / "lot_size" / None
     reasons: List[str]
 
 
 def calc_position_size(equity: float, entry_price: float, stop_loss: Optional[float],
                         cash_available: float, current_holdings_count: int,
                         account, lot_mode: str = "odd_lot",
-                        existing_position_value: float = 0.0) -> PositionSizeResult:
+                        existing_position_value: float = 0.0,
+                        min_stop_distance_pct: float = 0.0) -> PositionSizeResult:
     """account需要有`max_loss_pct`/`max_position_pct`/`max_holdings_count`
     三個屬性（即`ledger_store.Account`）。
 
@@ -65,7 +66,15 @@ def calc_position_size(equity: float, entry_price: float, stop_loss: Optional[fl
     請由呼叫端傳`current_holdings_count=0`跳過那項檢查。
 
     lot_mode："odd_lot"（預設）=維持原始股數、用零股成交；"skip"=捨去到
-    最近的1000倍數，捨去後為0就整筆核准失敗（見模組docstring）。"""
+    最近的1000倍數，捨去後為0就整筆核准失敗（見模組docstring）。
+
+    min_stop_distance_pct：最小停損距離（占進場價的比例）。停損價離進場價
+    不到這個比例就回傳`binding_constraint="stop_too_close"`、拒絕下單——
+    「低於進場價」擋不掉「差1e-13」那種格子，而那種格子算出來的股數跟R倍數
+    都沒有風險依據（2026-12-25 回測實測單筆R = -3.4e14）。預設0.0＝不檢查，
+    行為跟加這個參數之前完全相同；真正的值由呼叫端從trading_rules.yaml的
+    `risk_guard.min_stop_distance_pct`讀出來傳入（跟lot_mode同一個做法，
+    這個模組是純函式、不讀yaml）。"""
     if current_holdings_count >= account.max_holdings_count:
         return PositionSizeResult(
             shares=0, approved=False, binding_constraint="holdings_count",
@@ -79,6 +88,14 @@ def calc_position_size(equity: float, entry_price: float, stop_loss: Optional[fl
         )
 
     risk_per_share = entry_price - stop_loss
+    # 「低於進場價」還不夠：差一點點的停損價算出來的股數沒有風險依據
+    # （分母趨近0，股數與R倍數都會炸開）。剛好等於門檻算有效。
+    if min_stop_distance_pct and risk_per_share < entry_price * min_stop_distance_pct:
+        return PositionSizeResult(
+            shares=0, approved=False, binding_constraint="stop_too_close",
+            reasons=[f"停損價距進場價僅 {risk_per_share / entry_price:.3%}，"
+                     f"低於最小停損距離 {min_stop_distance_pct:.1%}，視同無效停損"],
+        )
     # 單檔部位上限扣掉已持有市值＝這筆還能加多少（開新倉時
     # existing_position_value=0，等同沒有這層扣除）。已經吃滿時是負數，
     # math.floor 後會是負的，下面 final_shares <= 0 的分支會擋掉。

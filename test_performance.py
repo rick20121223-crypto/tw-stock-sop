@@ -292,6 +292,40 @@ class TestMatchFifo(unittest.TestCase):
         self.assertIsNone(ct.r_multiple)
         self.assertGreater(ct.net_pnl, 0)
 
+    def test_stop_loss_too_close_to_entry_excluded_from_r(self):
+        """跟「沒填停損價」同樣處理：分母小到沒有解讀價值時 r_multiple 回 None，
+        不是回一個天文數字。引擎那邊 position_sizing 已經擋掉這種單了，但
+        match_fifo 也吃手動登打的帳本資料，這裡是第二道防線。
+
+        0.01 / 101 = 0.0099%，遠低於 trading_rules.yaml 的 0.5% 門檻。
+        修正前這筆的 R 會是 +749（net_pnl 7,490 / 風險 10 元）。"""
+        costs = _costs()
+        buy = Fill(id="b6", account_id="v1", code="2330", side="買", price=101, shares=1000,
+                   fill_date=date(2026, 5, 1), fee=calc_fee(101, 1000, costs),
+                   planned_stop_loss=100.99)
+        sell = Fill(id="s6", account_id="v1", code="2330", side="賣", price=110, shares=1000,
+                    fill_date=date(2026, 5, 20), fee=calc_fee(110, 1000, costs),
+                    tax=calc_sell_tax(110, 1000, is_etf=False, is_day_trade=False, costs=costs))
+        [ct] = match_fifo([buy, sell])
+        self.assertIsNone(ct.r_multiple)
+        self.assertGreater(ct.net_pnl, 0)  # 損益照算，只有 R 不算
+
+    def test_stop_loss_at_the_minimum_distance_still_has_r(self):
+        """邊界的另一邊：達到門檻的停損價要照常算 R，不可以一起誤殺。
+        進場 100.0、停損 99.5 ＝剛好 0.5%（挑這組數字是因為它在浮點下是精確的；
+        用 101/100.495 的話 101−100.495 = 0.50499...99 會差一個尾數掉到門檻
+        之下。防呆門檻不在乎「剛好等於」落在哪一邊，在乎的是 0% 被擋、1% 放行，
+        所以不為了這種尾數在正式程式裡加 epsilon）。"""
+        costs = _costs()
+        buy = Fill(id="b7", account_id="v1", code="2330", side="買", price=100.0, shares=1000,
+                   fill_date=date(2026, 6, 1), fee=calc_fee(100.0, 1000, costs),
+                   planned_stop_loss=99.5)
+        sell = Fill(id="s7", account_id="v1", code="2330", side="賣", price=110, shares=1000,
+                    fill_date=date(2026, 6, 20), fee=calc_fee(110, 1000, costs),
+                    tax=calc_sell_tax(110, 1000, is_etf=False, is_day_trade=False, costs=costs))
+        [ct] = match_fifo([buy, sell])
+        self.assertIsNotNone(ct.r_multiple)
+
     def test_etf_day_trade_fee_tax_already_fixed_on_fill(self):
         """fee/tax是成交當下就算好固定在Fill上的，match_fifo只負責加總，
         不重新判斷is_etf/is_day_trade——這裡確認即使是ETF當沖，match_fifo

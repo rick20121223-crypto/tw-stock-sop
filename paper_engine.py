@@ -147,7 +147,8 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
                  lot_mode: Optional[str] = None,
                  universe_version: str = "",
                  position_stops: Optional[Dict[str, float]] = None,
-                 pending_codes: Optional[set] = None) -> PlanResult:
+                 pending_codes: Optional[set] = None,
+                 min_stop_distance_pct: Optional[float] = None) -> PlanResult:
     """把某一天的訊號轉成委託單。純函式：不讀寫任何帳本、不打API。
 
     account：需要有 max_loss_pct / max_position_pct / max_holdings_count
@@ -164,6 +165,10 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
     則會在 FIFO 配對時變成超賣。
     lot_mode：不傳就從 paper_trading.yaml 的 lot_handling.mode 讀（設定檔
     是單一來源，呼叫端不要各自寫死）。
+    min_stop_distance_pct：不傳就從 trading_rules.yaml 的
+    risk_guard.min_stop_distance_pct 讀（同上，設定檔是單一來源）。停損價離
+    進場價太近的候選會被刷掉、記成 stop_too_close——跟「根本沒停損價」的
+    invalid_stop_loss 分開記，報告才看得出是哪一種。
 
     現金與持股檔數是**邊配邊扣**的：同一天多筆買訊時，前面的單吃掉現金與
     空位之後，後面的單要用剩下的額度算。不這樣做的話同一天每筆都用同一個
@@ -172,6 +177,8 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
     """
     if lot_mode is None:
         lot_mode = PAPER_TRADING["lot_handling"]["mode"]
+    if min_stop_distance_pct is None:
+        min_stop_distance_pct = TRADING_RULES["risk_guard"]["min_stop_distance_pct"]
 
     held = {p.code: p for p in positions}
     stops = position_stops or {}
@@ -246,6 +253,7 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
             # 傳 0 就是「這筆不檢查檔數」。
             current_holdings_count=0 if is_add else holdings_count,
             account=account, lot_mode=lot_mode,
+            min_stop_distance_pct=min_stop_distance_pct,
             # 單檔部位上限要扣掉已持有市值，管的是「加完之後的總部位」。
             # 不傳這個的話同一檔連續加碼可以疊到遠超過上限（2026-12-19
             # 回測實測：2303 加碼19次、累計230萬，帳戶只有100萬）。

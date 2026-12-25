@@ -97,6 +97,32 @@ def test_no_stop_loss_means_no_order_and_a_recorded_reason():
     assert plan.skipped[0]["binding_constraint"] == "invalid_stop_loss"
 
 
+def test_stop_too_close_is_skipped_using_the_configured_minimum():
+    """最小停損距離不是寫死在 plan_orders 裡，是從 trading_rules.yaml 的
+    risk_guard.min_stop_distance_pct 讀出來傳給 position_sizing（跟 lot_mode
+    同一個做法：純函式不讀 yaml，設定由引擎注入）。
+
+    100.0 進場、99.7 停損＝0.3%，低於設定檔的 0.5%。"""
+    from performance import TRADING_RULES
+
+    assert TRADING_RULES["risk_guard"]["min_stop_distance_pct"] == 0.005
+    plan = pe.plan_orders(date(2026, 12, 18), _account(), equity=1_000_000.0,
+                           cash=1_000_000.0, positions=[],
+                           signals=[_signal(close=100.0, stop_loss=99.7)])
+    assert plan.orders == []
+    assert len(plan.skipped) == 1
+    assert plan.skipped[0]["binding_constraint"] == "stop_too_close"
+
+
+def test_minimum_stop_distance_can_be_overridden_per_call():
+    """設定檔是預設值，呼叫端仍可覆寫（敏感度分析要掃這個值時需要）。"""
+    plan = pe.plan_orders(date(2026, 12, 18), _account(), equity=1_000_000.0,
+                           cash=1_000_000.0, positions=[],
+                           signals=[_signal(close=100.0, stop_loss=99.7)],
+                           min_stop_distance_pct=0.001)
+    assert len(plan.orders) == 1
+
+
 def test_watch_signal_produces_nothing():
     plan = pe.plan_orders(date(2026, 12, 18), _account(), equity=1_000_000.0,
                            cash=1_000_000.0, positions=[],

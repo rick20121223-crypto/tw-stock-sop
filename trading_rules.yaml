@@ -9,6 +9,22 @@ account_defaults:
   max_holdings_count: 8       # 持股檔數上限
   max_loss_pct: 0.01          # 單筆最大虧損，占目前帳戶淨值的比例
 
+risk_guard:
+  # 最小停損距離：停損價離進場價不到這個比例就**視同沒有有效停損價**，拒絕
+  # 下單（position_sizing）、也不算R倍數（performance.match_fifo）。
+  #
+  # 這是防呆下限，不是策略參數。它要擋的是「停損價差進場價 1e-13」這種格子：
+  # 停損價是用當天均線算的，均線剛好落在收盤價上時，「進場價−停損價」這個
+  # 分母就趨近0——2026-12-25 的回測實測，滑價0的MA5情境出現過距離
+  # 0.000000%、單筆 R = -3.4e14，一筆就把458筆的平均拉到 -7.3e11
+  # （見 docs/backtest_2026-12-25.md 的第二條警語）。
+  #
+  # 0.5%（2026-12-25 使用者決定）。代價幾乎全壓在MA5那條：依上一輪18組的
+  # 成交紀錄，0.5%會刷掉MA5情境12~17%的買單、MA35約0.3~1.6%、MA120約
+  # 0.1~0.7%。調到1%或2%會刷掉MA5三到五成——那是改策略，不是防呆，要改
+  # 請另開情境軸去掃，不要直接動這個值。
+  min_stop_distance_pct: 0.005
+
 stock_pool:
   type: fixed_list           # fixed_list | index_constituents | liquidity_topn
   version_tag: "v1-固定清單-核心持股"  # 每筆Order/Fill都會記錄這個字串（見ledger_store.Order/performance.Fill的universe_version欄位）

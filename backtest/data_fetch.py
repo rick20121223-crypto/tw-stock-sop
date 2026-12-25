@@ -11,10 +11,13 @@
   ex_date當天及之後的收盤價維持原值，ex_date以前的價格全部乘上
   ratio=after_price/before_price（多次事件連乘），數學上等同標準的
   「以目前股價為基準」還原法。
-  限制：TaiwanStockDividendResult只涵蓋除權除息，不含減資
-  （capital reduction）——若回測期間個股有減資，減資當天會有一個資料
-  本身就存在、但這支程式不會還原的價格斷層，呼叫端用
-  detect_price_gaps()抓出來，寫進報告的限制欄位。
+  TaiwanStockDividendResult只涵蓋除權除息，另外兩種會造成價格斷層的事件
+  各有自己的免費資料集，一併還原（2026-12-25 補）：
+    分割／面額變更  TaiwanStockSplitPrice（fetch_split_events）
+    減資　　　　　　TaiwanStockCapitalReductionReferencePrice
+                    （fetch_capital_reduction_events，ratio>1）
+  三種事件都轉成同一個[date, ratio]形狀餵進還原函式。還原不掉的殘餘斷層
+  （三個資料集都沒涵蓋的事件）仍由detect_price_gaps()抓出來寫進報告。
 - 流動性前100名：FinMind免費額度查不到「不指定data_id」的全市場批次資料
   （實測回400 'Your level is free'），改用本專案institutional_ranking.py
   同款的作法——直接打TWSE／TPEx官方公開API拿全市場當天量值（免金鑰）。
@@ -84,6 +87,74 @@ def fetch_dividend_events(code: str, start_date: str, end_date: str,
     return df
 
 
+def _ratio_events(raw: pd.DataFrame, before_col: str, after_col: str) -> pd.DataFrame:
+    """把 FinMind 的「事件前價格／事件後參考價」兩欄換成還原用的
+    [date, ratio]，跟 fetch_dividend_events() 同一個形狀，三種事件才能餵進
+    同一個還原函式。"""
+    if raw.empty:
+        return pd.DataFrame(columns=["date", "ratio"])
+    return pd.DataFrame({
+        "date": raw["date"],
+        "ratio": raw[after_col] / raw[before_col],
+    })
+
+
+def fetch_split_events(code: str, start_date: str, end_date: str,
+                        api_token: str = "") -> pd.DataFrame:
+    """股票分割／面額變更（TaiwanStockSplitPrice，免費額度查得到）。
+    回傳 [date, ratio]，ratio = after_price/before_price（<1，例如 1:4 分割
+    是 0.25）。date 往前（不含當天）的價格都要乘上這個 ratio。
+
+    這是 0050 2025-06-18 那次 1:4 分割（188.65 → 47.16）唯一的資料來源——
+    TaiwanStockDividendResult 不涵蓋分割。"""
+    cache_file = CACHE_DIR / f"split_{code}_{start_date}_{end_date}.csv"
+    if cache_file.exists():
+        return pd.read_csv(cache_file)
+    raw = fetch_finmind("TaiwanStockSplitPrice", code, start_date, end_date, api_token)
+    df = _ratio_events(raw, "before_price", "after_price")
+    # 寫檔放在 fetch_finmind 之後：API 失敗時例外往上拋、不留下空快取檔。
+    # 留下來的話下次重跑會把「查不到（例如 402 額度用完）」讀成「沒有分割」。
+    df.to_csv(cache_file, index=False)
+    return df
+
+
+def fetch_capital_reduction_events(code: str, start_date: str, end_date: str,
+                                    api_token: str = "") -> pd.DataFrame:
+    """減資（TaiwanStockCapitalReductionReferencePrice，免費額度查得到）。
+    回傳 [date, ratio]，ratio = PostReductionReferencePrice /
+    ClosingPriceonTheLastTradingDay。減資股數變少、參考價往上，所以
+    **ratio > 1**（除權息與分割都 < 1），往前還原是把事件日之前的價格乘大。
+
+    限制（寫進報告、不自己編數字）：現金減資會退還現金給股東，而參考價公式
+    已經把「退現」與「減資比例」綁在一起算進 after/before 裡。這裡只當成
+    價格連續性處理，等於沒把那筆退現算成報酬——對有現金減資的個股，含息
+    報酬會**低估**一點點，跟「回測部位收不到股利」同一個性質。"""
+    cache_file = CACHE_DIR / f"reduction_{code}_{start_date}_{end_date}.csv"
+    if cache_file.exists():
+        return pd.read_csv(cache_file)
+    raw = fetch_finmind("TaiwanStockCapitalReductionReferencePrice", code,
+                         start_date, end_date, api_token)
+    df = _ratio_events(raw, "ClosingPriceonTheLastTradingDay",
+                        "PostReductionReferencePrice")
+    df.to_csv(cache_file, index=False)
+    return df
+
+
+def fetch_continuity_events(code: str, start_date: str, end_date: str,
+                             api_token: str = "") -> pd.DataFrame:
+    """分割＋減資合起來的 [date, ratio]。這兩種是**單位換算**、不是報酬，
+    所以兩條序列（還原價與含息）都只往前乘 ratio——名字叫 continuity 就是
+    為了跟除權息（含息序列要往後補回來）分開，避免把 1:4 分割當成 +300%
+    報酬（見 apply_total_return_adjustment 的 continuity_events 參數）。"""
+    frames = [
+        fetch_split_events(code, start_date, end_date, api_token),
+        fetch_capital_reduction_events(code, start_date, end_date, api_token),
+    ]
+    merged = pd.concat([f for f in frames if not f.empty], ignore_index=True) \
+        if any(not f.empty for f in frames) else pd.DataFrame(columns=["date", "ratio"])
+    return merged
+
+
 def apply_back_adjustment(df_raw: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
     """對 open/max/min/close 做「向前還原」：事件日之前（不含當天）的價格
     全部乘上事件 ratio，多個事件連乘。不改 volume（還原股價不等比例還原
@@ -110,17 +181,27 @@ def fetch_adjusted_daily(code: str, market: str, start_date: str, end_date: str,
     df_raw = fetch_raw_daily(code, market, start_date, end_date, api_token)
     if df_raw.empty or market != "TW":
         return df_raw
-    events = fetch_dividend_events(code, start_date, end_date, api_token)
+    events = pd.concat([
+        fetch_dividend_events(code, start_date, end_date, api_token),
+        fetch_continuity_events(code, start_date, end_date, api_token),
+    ], ignore_index=True)
     return apply_back_adjustment(df_raw, events)
 
 
-def apply_total_return_adjustment(df_raw: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
+def apply_total_return_adjustment(df_raw: pd.DataFrame, events: pd.DataFrame,
+                                   continuity_events: Optional[pd.DataFrame] = None) -> pd.DataFrame:
     """跟apply_back_adjustment()用同一組除權息比例資料(ratio=after_price/
     before_price)，但方向相反：不是把「事件日之前」的價格往下乘ratio還原，
     是把「事件日(含)之後」的價格往上乘1/ratio，模擬股利有重新投入、不會
     因為除權息而讓價格序列出現向下的缺口。多個事件連乘，用於跟0050這類
     ETF對照時的「含息報酬率」計算（見fetch_total_return_daily），不用於
-    個股本身的訊號判斷（訊號判斷要用apply_back_adjustment()的還原股價）。"""
+    個股本身的訊號判斷（訊號判斷要用apply_back_adjustment()的還原股價）。
+
+    continuity_events（分割／減資，見fetch_continuity_events）走的是**另一個
+    方向**：跟apply_back_adjustment()一樣往前乘ratio，不往後乘1/ratio。
+    分割不是報酬、是單位換算——1:4分割往後乘1/0.25會讓含息序列憑空生出
+    +300%報酬，比「漏掉分割所以低估75%」那個bug更糟。不傳就是None，行為
+    跟加這個參數之前完全相同。"""
     df = df_raw.copy()
     if df.empty:
         return df
@@ -130,6 +211,11 @@ def apply_total_return_adjustment(df_raw: pd.DataFrame, events: pd.DataFrame) ->
         ev_date = pd.Timestamp(ev["date"])
         mask = dates >= ev_date
         factor.loc[mask] *= 1.0 / ev["ratio"]
+    if continuity_events is not None:
+        for _, ev in continuity_events.iterrows():
+            ev_date = pd.Timestamp(ev["date"])
+            mask = dates < ev_date
+            factor.loc[mask] *= ev["ratio"]
     for col in ("open", "max", "min", "close"):
         if col in df.columns:
             df[col] = df[col] * factor
@@ -146,7 +232,8 @@ def fetch_total_return_daily(code: str, market: str, start_date: str, end_date: 
     if df_raw.empty or market != "TW":
         return df_raw
     events = fetch_dividend_events(code, start_date, end_date, api_token)
-    return apply_total_return_adjustment(df_raw, events)
+    continuity = fetch_continuity_events(code, start_date, end_date, api_token)
+    return apply_total_return_adjustment(df_raw, events, continuity_events=continuity)
 
 
 def detect_price_gaps(df_adj: pd.DataFrame, threshold: float = 0.20) -> pd.DataFrame:
@@ -255,6 +342,34 @@ def _recent_trading_dates(n: int, as_of: Optional[str] = None) -> List[str]:
     return out
 
 
+def twse_avg_turnover(lookback_days: int = 5, as_of: Optional[str] = None
+                       ) -> Tuple[pd.Series, Dict[str, str], List[str]]:
+    """上市股票近lookback_days個交易日的成交金額均值。
+    回傳 (均值Series, {code: 名稱}, 真正用到的交易日清單'YYYYMMDD')。
+
+    第三個回傳值是給股票池快照記錄用的——「這份名單是用哪幾天的成交值算
+    出來的」要留下來，才驗得出它沒有用到回測起日之後的資料（見
+    run_paper_backtest 的 liquidity 快照）。"""
+    turnover_sums: Dict[str, float] = {}
+    turnover_counts: Dict[str, int] = {}
+    names: Dict[str, str] = {}
+    used_dates: List[str] = []
+    for d in _recent_trading_dates(lookback_days, as_of):
+        day_data = fetch_twse_daily_turnover(d)
+        if day_data:
+            for code, (amt, name) in day_data.items():
+                turnover_sums[code] = turnover_sums.get(code, 0.0) + amt
+                turnover_counts[code] = turnover_counts.get(code, 0) + 1
+                names[code] = name
+            used_dates.append(d)
+        if len(used_dates) >= lookback_days:
+            break
+        time.sleep(0.3)
+    avg = pd.Series({c: turnover_sums[c] / turnover_counts[c] for c in turnover_sums},
+                     dtype=float)
+    return avg, names, used_dates
+
+
 def build_liquidity_universe(top_n: int = 100, lookback_days: int = 5,
                               as_of: Optional[str] = None,
                               include_tpex: bool = True) -> List[Tuple[str, str, str]]:
@@ -272,24 +387,7 @@ def build_liquidity_universe(top_n: int = 100, lookback_days: int = 5,
     另一種存活者偏誤，所以寧可只做上市、少掉上櫃的涵蓋範圍，也不要混進
     一份看不出來的污染。
     """
-    candidate_dates = _recent_trading_dates(lookback_days, as_of)
-    twse_turnover: Dict[str, float] = {}
-    twse_names: Dict[str, str] = {}
-    used = 0
-    turnover_sums: Dict[str, float] = {}
-    turnover_counts: Dict[str, int] = {}
-    for d in candidate_dates:
-        day_data = fetch_twse_daily_turnover(d)
-        if day_data:
-            for code, (amt, name) in day_data.items():
-                turnover_sums[code] = turnover_sums.get(code, 0.0) + amt
-                turnover_counts[code] = turnover_counts.get(code, 0) + 1
-                twse_names[code] = name
-            used += 1
-        if used >= lookback_days:
-            break
-        time.sleep(0.3)
-    twse_avg = pd.Series({c: turnover_sums[c] / turnover_counts[c] for c in turnover_sums})
+    twse_avg, twse_names, _ = twse_avg_turnover(lookback_days, as_of)
 
     if include_tpex:
         tpex_data = fetch_tpex_latest_turnover()

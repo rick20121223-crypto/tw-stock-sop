@@ -77,6 +77,45 @@ class TestCalcPositionSize(unittest.TestCase):
         self.assertFalse(result.approved)
         self.assertEqual(result.binding_constraint, "invalid_stop_loss")
 
+    def test_rejected_when_stop_is_closer_than_the_minimum_distance(self):
+        """停損價「低於進場價」還不夠——差 0.3% 的停損算不出有意義的部位規模，
+        R 的分母也會炸開（docs/backtest_2026-12-25.md：滑價 0 的 MA5 情境出現
+        過距離 0.000000%、單筆 R = -3.4e14，一筆就把 458 筆的平均拉到 -7.3e11）。
+        2026-12-25 加上最小距離門檻，預設 0.5%（使用者決定）。"""
+        account = _FakeAccount()
+        result = calc_position_size(
+            equity=1_000_000.0, entry_price=100.0, stop_loss=99.7,
+            cash_available=500_000.0, current_holdings_count=0, account=account,
+            min_stop_distance_pct=0.005,
+        )
+        self.assertFalse(result.approved)
+        self.assertEqual(result.shares, 0)
+        # 刻意不跟 invalid_stop_loss 共用標籤：報告的「候選被刷掉的原因」
+        # 要分得出「根本沒停損價」跟「停損價太近」。
+        self.assertEqual(result.binding_constraint, "stop_too_close")
+        self.assertIn("0.5", result.reasons[0])
+
+    def test_stop_exactly_at_the_minimum_distance_is_approved(self):
+        """邊界：剛好等於門檻要放行，不是拒絕（>= 門檻就算有效）。"""
+        account = _FakeAccount()
+        result = calc_position_size(
+            equity=1_000_000.0, entry_price=100.0, stop_loss=99.5,
+            cash_available=500_000.0, current_holdings_count=0, account=account,
+            min_stop_distance_pct=0.005,
+        )
+        self.assertTrue(result.approved)
+
+    def test_minimum_distance_defaults_to_zero_so_callers_keep_old_behaviour(self):
+        """不傳這個參數時行為跟加它之前完全相同——真正的值由呼叫端
+        （paper_engine）從 trading_rules.yaml 讀出來傳進來，這個模組是純函式、
+        不讀 yaml（跟 lot_mode 同一個做法）。"""
+        account = _FakeAccount()
+        result = calc_position_size(
+            equity=1_000_000.0, entry_price=100.0, stop_loss=99.99,
+            cash_available=500_000.0, current_holdings_count=0, account=account,
+        )
+        self.assertTrue(result.approved)
+
     def test_rejected_when_cash_insufficient_for_even_one_share(self):
         account = _FakeAccount()
         result = calc_position_size(
