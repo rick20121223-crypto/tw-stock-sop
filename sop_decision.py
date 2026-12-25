@@ -1509,6 +1509,12 @@ def _find_unfilled_gap_levels(df: pd.DataFrame, tf: str,
     return supports, resistances
 
 
+# 「整理平台」來源標籤。提成常數是因為 platform_reject_ma_confirm 必須只挑
+# 這一類來源（排除前高/前低單次觸及、頸線、缺口），用字面值比對會在標籤文字
+# 改動時靜默失效。
+_PLATFORM_LABEL = "整理平台（近期多次觸碰確認）"
+
+
 def _find_platform_support_resistance(df: pd.DataFrame, tf: str, latest: pd.Series,
                                        w_bottom_neckline: Optional[float] = None,
                                        m_top_neckline: Optional[float] = None,
@@ -1539,9 +1545,9 @@ def _find_platform_support_resistance(df: pd.DataFrame, tf: str, latest: pd.Seri
     left = left.reset_index(drop=True)
     pivot_highs, pivot_lows = _find_pivot_points(left, pivot_window)
 
-    support_levels = [(s, "整理平台（近期多次觸碰確認）")
+    support_levels = [(s, _PLATFORM_LABEL)
                        for s in _cluster_pivot_levels(pivot_lows, tolerance, min_touches)]
-    resistance_levels = [(r, "整理平台（近期多次觸碰確認）")
+    resistance_levels = [(r, _PLATFORM_LABEL)
                           for r in _cluster_pivot_levels(pivot_highs, tolerance, min_touches)]
     # 2026-10-20：「整理平台」要求同一價位至少觸碰platform_min_touches次，
     # 單次孤立的歷史明顯高/低點（陽明2609案例的前高67.3）會被濾掉、完全
@@ -1733,6 +1739,191 @@ def _step6_left_side_platform(df: pd.DataFrame, tf: str, latest: pd.Series,
             )
 
     return bias, support_levels
+
+
+# ------------------------------------------------------------------
+# 2026-12-24新增：「平台壓力挑戰失敗 → 均線跌破確認」（caveat-only）
+# 來源：但丁老師 2026-12-22 答覆學生（講的是**台積電期貨**，平台2209元）
+#   「平台2209元那邊突破又挑戰失敗下殺」「就是遇壓力走弱，整個挑戰失敗」
+#   學生問主要看均線還是平台，老師答：「先看平台壓力，後續均線跌破確認」
+# ⚠️ 2209是台積電**期貨**的價位，不可拿去驗證2330現貨（兩者價格序列不同），
+#    所以這條規則沒有「照著老師案例跑一次」的現貨對照，只能靠回測驗。
+#
+# 跟既有兩條的分工（刻意都不動它們）：
+#   - _step6_left_side_platform()的「測試壓力未過」只看當日那一根，不跨日、
+#     也不追蹤後續均線——本規則補的就是跨日那一段。
+#   - _detect_rejected_rally_at_declining_ma()要求「均線下彎」且「期間收盤
+#     從未站上均線」，跟本規則的「突破失敗（曾站上又跌回）」正好互斥，
+#     而且那條會扣分。兩條條件不同、用途不同，不合併。
+#
+# ⚠️ 本 repo 的選擇、不是老師給的數字（老師沒說是哪一條均線、也沒給天數；
+#    35MA是學生提的）：
+#   - confirm_ma（用哪一條均線確認）
+#   - lookback_bars（第一階段回看幾根）
+#   兩個都在 sop_rules.yaml 標成「暫定值，待回測」。
+# ------------------------------------------------------------------
+def _bar_date(df: pd.DataFrame, idx: int) -> str:
+    """取第idx根的日期字串（日線只到日，Timestamp/字串兩種來源都吃）。"""
+    return str(df["date"].iloc[idx])[:10]
+
+
+def _detect_platform_reject_ma_confirm(df: pd.DataFrame, tf: str, latest: pd.Series,
+                                        ) -> Optional[dict]:
+    """偵測「平台壓力挑戰失敗 → 均線跌破確認」，沒偵測到回傳None。
+
+    第一階段（回看lookback_bars根，含當日）出現任一種：
+      a. 測試失敗：最高價進入平台壓力tolerance_pct範圍，收盤仍在壓力下方
+      b. 突破失敗：曾收盤站上平台壓力，之後收盤又跌回壓力下方
+    第二階段（確認）：第一階段成立後（含當日），收盤由均線之上跌到均線之下。
+    解除：最新收盤重新站上該平台壓力 → 兩階段都清除（該價位直接不列入）。
+
+    ⚠️ 防未來函數：每一根事件日的平台價位都用「那一天（含）以前」的資料重算
+    （_find_platform_support_resistance(df.iloc[:i+1])），不是拿今天算出來的
+    平台回頭套到過去的K棒上；所有比較也只用 <= i 的K棒。
+    """
+    cfg = RULES["indicators"].get("platform_reject_ma_confirm", {})
+    if not cfg.get("enabled", False):
+        return None
+    if tf not in cfg.get("applicable_timeframes", ["日"]):
+        return None
+
+    ma_col = cfg.get("confirm_ma", "MA5")
+    if ma_col not in df.columns:
+        return None
+    close_now, ma_now = latest.get("close"), latest.get(ma_col)
+    if pd.isna(close_now) or pd.isna(ma_now):
+        return None
+
+    lookback = int(cfg.get("lookback_bars", 5))
+    if lookback < 1 or len(df) < lookback:
+        return None
+
+    # 平台定義（價位、容忍帶、回看範圍）整套沿用left_side_platform，不另寫一套
+    tolerance = RULES["indicators"]["left_side_platform"]["tolerance_pct"]
+
+    closes, highs = df["close"], df["max"]
+    ma_series = df[ma_col]
+    start = len(df) - lookback
+    last_idx = len(df) - 1
+
+    candidates = []
+    for i in range(start, len(df)):
+        levels = _find_platform_support_resistance(df.iloc[: i + 1], tf, df.iloc[i])
+        if levels is None:
+            continue   # 這一根的左側資料不足，算不出平台
+        _supports, resistances = levels
+        close_i, high_i = closes.iloc[i], highs.iloc[i]
+        if pd.isna(close_i) or pd.isna(high_i):
+            continue
+        for level, src in resistances:
+            # 第一階段只收「整理平台」這個來源：單次前高、缺口、頸線先不納入
+            if src != _PLATFORM_LABEL or level <= 0:
+                continue
+            if close_i >= level:
+                continue          # 當根收盤就在壓力之上，不是挑戰失敗
+            if close_now >= level:
+                continue          # 解除：最新收盤已重新站上這個平台壓力
+            # 兩種都成立時標成「突破失敗」：它多帶了「曾經收盤站上過」這段
+            # 歷史，比單純「盤中碰到沒過」講得更多。
+            broke_before = bool((closes.iloc[start:i] >= level).any())
+            if broke_before:
+                kind = "突破失敗"
+            elif high_i >= level * (1 - tolerance):
+                # 本 repo 的選擇：只設下緣、不設上緣。盤中衝過壓力上緣
+                # （level*(1+tolerance)之上）但收盤跌回壓力下方，是同一件
+                # 「挑戰失敗」、而且更激烈的版本，設上緣會把最兇的那幾天濾掉。
+                kind = "測試失敗"
+            else:
+                continue
+            candidates.append({"platform": float(level), "stage1_kind": kind, "idx": i})
+
+    if not candidates:
+        return None
+
+    for cand in candidates:
+        i0 = cand["idx"]
+        seg_close = closes.iloc[i0:].to_numpy(dtype=float)
+        seg_ma = ma_series.iloc[i0:].to_numpy(dtype=float)
+        valid = ~(pd.isna(seg_close) | pd.isna(seg_ma))
+        above = valid & (seg_close >= seg_ma)
+        below = valid & (seg_close < seg_ma)
+        cand["never_above_ma"] = not bool(above.any())
+        cand["confirmed"] = False
+        cand["confirm_date"] = None
+        if not cand["never_above_ma"]:
+            first_above = int(above.argmax())
+            after = below[first_above + 1:]
+            if bool(after.any()):
+                cand["confirmed"] = True
+                cand["confirm_date"] = _bar_date(df, i0 + first_above + 1 + int(after.argmax()))
+
+    # 已確認的優先；其次事件日較新；再其次平台價位離收盤較近（較相關）
+    best = sorted(candidates,
+                   key=lambda c: (c["confirmed"], c["idx"], -c["platform"]),
+                   reverse=True)[0]
+    return {
+        "platform": best["platform"],
+        "stage1_kind": best["stage1_kind"],
+        "stage1_date": _bar_date(df, best["idx"]),
+        "stage1_is_today": best["idx"] == last_idx,
+        "confirmed": best["confirmed"],
+        "confirm_date": best["confirm_date"],
+        "never_above_ma": best["never_above_ma"],
+        "ma_col": ma_col,
+        "ma_value": float(ma_now),
+        "close": float(close_now),
+    }
+
+
+def _platform_reject_ma_confirm_caveat(detail: Optional[dict], caveats: List[str]) -> None:
+    if detail is None:
+        return
+    platform = detail["platform"]
+    ma_col, ma_value, close = detail["ma_col"], detail["ma_value"], detail["close"]
+    head = (f"左側整理平台壓力 {platform:.2f}，{detail['stage1_date']}出現"
+            f"{detail['stage1_kind']}")
+    now = f"目前收盤 {close:.2f}／{ma_col} {ma_value:.2f}"
+
+    # 與_step6「測試壓力未過」同日同價位的處理（見sop_rules.yaml該處註解）：
+    # 只有「當日的測試失敗」跟那條講的是**同一件事**（盤中碰到壓力、收盤沒
+    # 過），這時不重複講，保留step6那條（它還多講了盤中最高價）。第二階段
+    # 已確認時，「均線跌破」是那條完全沒有的新資訊，仍然要出聲，比照既有
+    # close_below_low_caveat × open_reversal 的作法註明是同一個平台測試。
+    # 用關鍵字比對而不是在這裡複製一份step6的觸發條件：那份條件只該有一份，
+    # 複製出來的第二份會在step6改動時靜默失準（repo既有回測也是靠這個關鍵字
+    # 當錨點）。
+    overlaps_step6 = (
+        detail["stage1_kind"] == "測試失敗" and detail["stage1_is_today"]
+        # 價位比對帶前導空白：Step6兩種版本的文字都是「…壓力約 100.00，」或
+        # 「…整理平台 100.00，」，都有這個空白；不帶空白的話「100.00」會誤中
+        # 「1100.00」這種不同價位。
+        and any("測試壓力未過" in c and f" {platform:.2f}" in c for c in caveats)
+    )
+    if overlaps_step6 and not detail["confirmed"]:
+        return
+    same_event_note = ("（與上方「測試壓力未過」為同一個平台測試，本條多講後續"
+                       "均線跌破確認）" if overlaps_step6 else "")
+
+    if detail["confirmed"]:
+        text = (f"🚨 平台壓力挑戰失敗 → 均線跌破確認：{head}；"
+                f"其後 {detail['confirm_date']} 收盤由 {ma_col} 之上跌到之下，"
+                f"第二階段確認。{now}。依但丁老師「先看平台壓力，後續均線跌破確認」，"
+                f"視為遇壓力走弱、整個挑戰失敗；收盤重新站上 {platform:.2f} 才算解除"
+                + same_event_note)
+    elif detail["never_above_ma"]:
+        text = (f"⚠️ 平台壓力挑戰失敗（第一階段）：{head}。{now}——但第一階段成立"
+                f"後收盤**均線本來就未站上**（{ma_col}），依本規則不算第二階段"
+                f"「由均線之上跌到之下」的確認，不要當成均線剛轉弱的新訊號；"
+                f"收盤重新站上 {platform:.2f} 即解除"
+                + same_event_note)
+    else:
+        text = (f"⚠️ 平台壓力挑戰失敗（第一階段）：{head}。{now}，尚未出現"
+                f"「收盤由 {ma_col} 之上跌到之下」的第二階段確認；依但丁老師"
+                f"「先看平台壓力，後續均線跌破確認」，先列警示等均線確認，"
+                f"收盤重新站上 {platform:.2f} 即解除"
+                + same_event_note)
+
+    caveats.append(text + "（僅提示，不計分、不改變結論）")
 
 
 # ------------------------------------------------------------------
@@ -2325,6 +2516,10 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str) -> Verdict:
                                df, tf, latest, caveats)
     # 2026-12-12新增：跌破今開後拉回站穩（多方鏡像，caveat-only）
     _open_recovery_caveat(_detect_open_recovery(df, tf, latest), caveats)
+    # 2026-12-24新增：平台壓力挑戰失敗 → 均線跌破確認（caveat-only）。
+    # 一定要擺在Step6之後：去重要看Step6那條「測試壓力未過」有沒有已經出聲。
+    _platform_reject_ma_confirm_caveat(
+        _detect_platform_reject_ma_confirm(df, tf, latest), caveats)
     if _obv_bull_trap_caveat(open_reversal, volume_bias, caveats):
         obv_cfg = RULES["indicators"]["volume"]["obv_bull_trap_caveat"]
         if obv_cfg.get("obv_bull_trap_suppress_bonus", False):
