@@ -105,6 +105,11 @@ WARMUP_CALENDAR_DAYS = 420
 # （哪一天開始四週期都齊備，就從那天開始），不要寫死一個會過期的日期。
 MODES = ("long_only", "full_mtf")
 
+# None＝sop_rules.yaml 的 default 那條。逐日判讀快取會把每一條的停損價都算好
+# （只是多讀幾個均線欄位），這樣跑多組情境時判讀不必重算。
+STOP_SCENARIOS = [None] + list(
+    RULES["entry_rules"]["trial"]["failure_exit"]["stop_loss_ma"]["日"]["scenarios"])
+
 
 def _parse_args():
     p = argparse.ArgumentParser(description=__doc__,
@@ -346,10 +351,21 @@ def _replay(dates, signals_for, price_lookup, account, initial_capital: float,
             "cancelled": cancelled, "pending_at_end": len(pending)}
 
 
-def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage_pct: float,
-        initial_capital: float, signal_price: str = "adjusted",
-        measure_basis_diff: bool = False, universe: str = "core",
-        universe_top_n: int = 100) -> dict:
+def prepare_context(mode: str, api_token: str, start: str, end: str,
+                     signal_price: str = "adjusted", measure_basis_diff: bool = False,
+                     universe: str = "core", universe_top_n: int = 100) -> dict:
+    """載入資料 ＋ 建好所有情境共用的東西，回傳一個可重複使用的 ctx。
+
+    為什麼要分出來：訊號判讀跟 --stop-scenario / --slippage **完全無關**
+    （情境只決定 stop_loss_price() 讀哪一欄均線、滑價只進 costs），但原本
+    每一組情境都呼叫一次 run()，就把 evaluate_as_of() 整個重算一遍——
+    3個停損情境×3組滑價＝同一份判讀算9遍（流動性前100那份單趟實測約45分鐘，
+    9遍就是7小時）。ctx 讓判讀只算一次（`signal_rows` 逐日落快取），
+    各情境只重放。
+
+    ⚠️ 一個 ctx 綁定一組 (mode, universe, start, end, signal_price)。換任何
+    一項都要重建，不要共用——那幾項會改變判讀本身。
+    """
     watchlist = _build_watchlist(universe, universe_top_n, start)
     if not watchlist:
         raise RuntimeError(f"股票池是空的（universe={universe}）——"
@@ -380,7 +396,6 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
         other_loaded, _ = _load_all_frames(watchlist, api_token, fetch_start, end,
                                             use_intraday=(mode == "full_mtf"),
                                             adjusted=not use_adjusted)
-    basis_same = basis_diff = 0
 
     # 還原之後仍然存在的單日跳空：TaiwanStockDividendResult 只涵蓋除權除息，
     # 減資造成的斷層還原不掉，會在指標上變成一個假的暴漲/暴跌。抓出來列進
@@ -397,63 +412,106 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
                 if (not start or day >= start) and (not end or day <= end):
                     price_gaps.append((code, day, float(row["pct_change"])))
 
+    return {
+        "mode": mode, "universe": universe, "signal_price": signal_price,
+        "measure_basis_diff": measure_basis_diff,
+        "loaded": loaded, "other_loaded": other_loaded, "errors": errors,
+        "dates": dates, "price_lookup": price_lookup, "price_tables": price_tables,
+        "price_gaps": price_gaps,
+        "benchmark": _benchmark_prices(api_token, fetch_start, end),
+        # 逐日判讀快取：as_of -> [{code,name,signal,close,stops,turnover,detail}]
+        # stops 是**所有**停損情境各自的價位（已換回實際尺度），這樣第二組
+        # 情境才不用重算判讀。
+        "signal_rows": {},
+        "data_gaps": 0, "basis_same": 0, "basis_diff": 0,
+    }
+
+
+def _signal_rows(ctx: dict, as_of: str) -> list:
+    """某一天所有標的的判讀，落快取。回傳的是「跟情境無關」的中間格式，
+    由 run() 依停損情境挑出對應的停損價再組成 pe.SignalRow。"""
+    if as_of in ctx["signal_rows"]:
+        return ctx["signal_rows"][as_of]
+
+    price_lookup = ctx["price_lookup"]
+    rows = []
+    for code, info in ctx["loaded"].items():
+        try:
+            result = evaluate_as_of(info["frames"], as_of, "TW", info["overrides"],
+                                     include_dataframes=True)
+        except ValueError:
+            continue  # 這檔在這個 as_of 還沒有任何日K（例如晚上市）
+        if str(result["資料日期"])[:10] != as_of:
+            continue  # 這檔當天沒交易（停牌/還沒上市），不是新的判讀
+        if result["資料不足但書"]:
+            ctx["data_gaps"] += 1
+
+        actual = price_lookup(code, as_of)
+        if actual is None:
+            continue  # 沒有實際價就沒辦法下單（第一根K棒沒有前收）
+
+        day_slice = result["原始資料"]["日"]
+        factor = _adj_factor(day_slice)
+        signal = classify_final(result["最終建議"])
+
+        if ctx["measure_basis_diff"] and code in ctx["other_loaded"]:
+            other = ctx["other_loaded"][code]
+            try:
+                other_result = evaluate_as_of(other["frames"], as_of, "TW",
+                                               other["overrides"])
+            except ValueError:
+                other_result = None
+            if other_result is not None:
+                if classify_final(other_result["最終建議"]) == signal:
+                    ctx["basis_same"] += 1
+                else:
+                    ctx["basis_diff"] += 1
+
+        # 停損價在還原序列上算出來之後換回實際尺度，才跟進場價同一個單位
+        # （position_sizing 用兩者的距離反推股數）
+        stops = {}
+        for scenario in STOP_SCENARIOS:
+            value = pe.stop_loss_price(day_slice, scenario)
+            stops[scenario] = None if value is None else value / factor
+
+        rows.append({
+            "code": code, "name": info["name"], "signal": signal,
+            # 收盤價用實際價，不是還原價——下單金額與損益都照實際價算
+            "close": float(actual["close"]),
+            "stops": stops,
+            "turnover": _avg_trade_value(ctx["price_tables"], code, as_of),
+            "detail": result["最終建議"],
+        })
+    ctx["signal_rows"][as_of] = rows
+    return rows
+
+
+def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage_pct: float,
+        initial_capital: float, signal_price: str = "adjusted",
+        measure_basis_diff: bool = False, universe: str = "core",
+        universe_top_n: int = 100, ctx: dict = None) -> dict:
+    """跑一組情境。ctx 不給就自己建一份（單組情境時這樣最簡單）；要跑多組
+    情境的呼叫端請自己 prepare_context() 一次、每組都傳同一個 ctx 進來，
+    否則同一份判讀會被重算 N 遍（見 prepare_context 的 docstring）。"""
+    if ctx is None:
+        ctx = prepare_context(mode, api_token, start, end, signal_price,
+                               measure_basis_diff, universe, universe_top_n)
+    loaded = ctx["loaded"]
+    errors = ctx["errors"]
+    dates = ctx["dates"]
+    price_lookup = ctx["price_lookup"]
+    price_gaps = ctx["price_gaps"]
+
     account = Account(account_id=f"bt_{mode}", label=f"回測({mode})",
                        initial_capital=initial_capital)
     costs = {**COSTS, "slippage": {**COSTS.get("slippage", {}), "pct": slippage_pct}}
 
-    data_gaps = 0
-
     def _signals_for(as_of: str) -> list:
-        """某一天所有標的的判讀 → SignalRow。逐日回放本身在 _replay()，
-        這個 callback 只負責「這天的訊號長什麼樣」。"""
-        nonlocal data_gaps, basis_same, basis_diff
-        signals = []
-        for code, info in loaded.items():
-            try:
-                result = evaluate_as_of(info["frames"], as_of, "TW", info["overrides"],
-                                         include_dataframes=True)
-            except ValueError:
-                continue  # 這檔在這個 as_of 還沒有任何日K（例如晚上市）
-            if str(result["資料日期"])[:10] != as_of:
-                continue  # 這檔當天沒交易（停牌/還沒上市），不是新的判讀
-            if result["資料不足但書"]:
-                data_gaps += 1
-
-            actual = price_lookup(code, as_of)
-            if actual is None:
-                continue  # 沒有實際價就沒辦法下單（第一根K棒沒有前收）
-
-            day_slice = result["原始資料"]["日"]
-            factor = _adj_factor(day_slice)
-            stop_on_signal_scale = pe.stop_loss_price(day_slice, stop_scenario)
-
-            signal = classify_final(result["最終建議"])
-            if measure_basis_diff and code in other_loaded:
-                other = other_loaded[code]
-                try:
-                    other_result = evaluate_as_of(other["frames"], as_of, "TW",
-                                                   other["overrides"])
-                except ValueError:
-                    other_result = None
-                if other_result is not None:
-                    if classify_final(other_result["最終建議"]) == signal:
-                        basis_same += 1
-                    else:
-                        basis_diff += 1
-
-            signals.append(pe.SignalRow(
-                code=code, name=info["name"],
-                signal=signal,
-                # 收盤價用實際價，不是還原價——下單金額與損益都照實際價算
-                close=float(actual["close"]),
-                # 停損價在還原序列上算出來之後換回實際尺度，才跟進場價同一個
-                # 單位（position_sizing 用兩者的距離反推股數）
-                stop_loss=(stop_on_signal_scale / factor
-                            if stop_on_signal_scale is not None else None),
-                avg_trade_value_20d=_avg_trade_value(price_tables, code, as_of),
-                entry_reason_detail=result["最終建議"],
-            ))
-        return signals
+        return [pe.SignalRow(code=r["code"], name=r["name"], signal=r["signal"],
+                              close=r["close"], stop_loss=r["stops"][stop_scenario],
+                              avg_trade_value_20d=r["turnover"],
+                              entry_reason_detail=r["detail"])
+                 for r in _signal_rows(ctx, as_of)]
 
     replayed = _replay(dates, _signals_for, price_lookup, account, initial_capital, costs,
                         universe_version=_universe_version(mode, universe))
@@ -478,7 +536,7 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
     #
     # 帳戶報酬率含閒置現金，這是誠實的：沒投出去的錢也是你的本金，不投就是
     # 一個選擇的結果，不該從分母裡拿掉。
-    benchmark = _benchmark_prices(api_token, fetch_start, end)
+    benchmark = ctx["benchmark"]
     window = (dates[0], dates[-1]) if dates else (None, None)
     portfolio_return = final_equity / initial_capital - 1
 
@@ -509,11 +567,11 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
         "initial_capital": initial_capital,
         "dates": dates, "fills": all_fills, "closed": closed, "stats": stats,
         "gate": gate, "equity_curve": equity_curve, "final_equity": final_equity,
-        "skipped": skipped_counts, "errors": errors, "data_gaps": data_gaps,
+        "skipped": skipped_counts, "errors": errors, "data_gaps": ctx["data_gaps"],
         "codes": len(loaded), "signal_price": signal_price,
         "comparison": comparison, "universe": universe,
         "exit_reasons": exit_reasons,
-        "basis_same": basis_same, "basis_diff": basis_diff,
+        "basis_same": ctx["basis_same"], "basis_diff": ctx["basis_diff"],
         "price_gaps": price_gaps,
         "cancelled_orders": replayed["cancelled"],
         "pending_at_end": replayed["pending_at_end"],
@@ -667,14 +725,19 @@ if __name__ == "__main__":
     args = _parse_args()
     token = args.token or os.environ.get("FINMIND_TOKEN", "")
 
-    scenarios = RULES["entry_rules"]["trial"]["failure_exit"]["stop_loss_ma"]["日"]["scenarios"]
     if args.stop_scenario == "all":
-        stop_scenarios = list(scenarios)
+        stop_scenarios = [sc for sc in STOP_SCENARIOS if sc is not None]
     elif args.stop_scenario == "default":
         stop_scenarios = [None]
     else:
         stop_scenarios = [args.stop_scenario]
     slippages = [float(x) for x in args.slippage.split(",")]
+
+    # 判讀只算一次，所有情境共用（見 prepare_context 的 docstring）
+    ctx = prepare_context(args.mode, token, args.start, args.end,
+                           signal_price=args.signal_price,
+                           measure_basis_diff=args.measure_price_basis_diff,
+                           universe=args.universe, universe_top_n=args.universe_top_n)
 
     for stop in stop_scenarios:
         for slip in slippages:
@@ -683,7 +746,7 @@ if __name__ == "__main__":
                           signal_price=args.signal_price,
                           measure_basis_diff=args.measure_price_basis_diff,
                           universe=args.universe,
-                          universe_top_n=args.universe_top_n)
+                          universe_top_n=args.universe_top_n, ctx=ctx)
             result["stop_scenario"] = stop or "default"
             _print_summary(result)
             _write_outputs(result)
