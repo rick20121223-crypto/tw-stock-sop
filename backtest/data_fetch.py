@@ -99,6 +99,16 @@ def _ratio_events(raw: pd.DataFrame, before_col: str, after_col: str) -> pd.Data
     })
 
 
+def _concat_events(frames: List[pd.DataFrame]) -> pd.DataFrame:
+    """合併多組 [date, ratio]。空表要先濾掉——pandas 對「含空表的 concat」
+    發 FutureWarning，而且未來版本會改變結果的 dtype 判定方式（事件表常常
+    是空的：多數個股沒有分割也沒有減資）。"""
+    non_empty = [f for f in frames if not f.empty]
+    if not non_empty:
+        return pd.DataFrame(columns=["date", "ratio"])
+    return pd.concat(non_empty, ignore_index=True)
+
+
 def fetch_split_events(code: str, start_date: str, end_date: str,
                         api_token: str = "") -> pd.DataFrame:
     """股票分割／面額變更（TaiwanStockSplitPrice，免費額度查得到）。
@@ -150,9 +160,7 @@ def fetch_continuity_events(code: str, start_date: str, end_date: str,
         fetch_split_events(code, start_date, end_date, api_token),
         fetch_capital_reduction_events(code, start_date, end_date, api_token),
     ]
-    merged = pd.concat([f for f in frames if not f.empty], ignore_index=True) \
-        if any(not f.empty for f in frames) else pd.DataFrame(columns=["date", "ratio"])
-    return merged
+    return _concat_events(frames)
 
 
 def apply_back_adjustment(df_raw: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
@@ -181,10 +189,10 @@ def fetch_adjusted_daily(code: str, market: str, start_date: str, end_date: str,
     df_raw = fetch_raw_daily(code, market, start_date, end_date, api_token)
     if df_raw.empty or market != "TW":
         return df_raw
-    events = pd.concat([
+    events = _concat_events([
         fetch_dividend_events(code, start_date, end_date, api_token),
         fetch_continuity_events(code, start_date, end_date, api_token),
-    ], ignore_index=True)
+    ])
     return apply_back_adjustment(df_raw, events)
 
 
