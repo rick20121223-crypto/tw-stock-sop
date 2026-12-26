@@ -2440,7 +2440,42 @@ def _apply_buy_add_sync_gate(tf: str, conclusion: str, fast_slope_up: bool,
 # ------------------------------------------------------------------
 # 主入口：單一週期綜合判讀
 # ------------------------------------------------------------------
-def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str) -> Verdict:
+MARKET_REGIMES = (None, "bull", "bear")
+
+
+def _partial_reduce_caveat(market_regime) -> str:
+    """volume_bear_confirm_partial 分支的 caveat 文字。
+
+    market_regime：None（查不到／沒餵，＝日常路徑）／"bull"／"bear"。
+    拼錯的值**直接炸**，不要當成多頭處理——那會在最該升級減碼的時候給出
+    最寬鬆的建議（見 test_bear_regime_partial_reduce.py）。
+    """
+    if market_regime not in MARKET_REGIMES:
+        raise ValueError(
+            f"market_regime={market_regime!r} 不是認得的值，只接受 {MARKET_REGIMES}")
+
+    cfg = RULES["sell_rules"]["volume_bear_confirm_partial_reduce"]
+    base = ("頂背離+OBV同步走弱，但生死線仍偏多（均線未破壞），回測（60檔/36個月/"
+            "138筆事件）顯示這類訊號後20日續跌45%、上漲55%，且兩端皆有肥尾"
+            "（最差-47%、最佳+75%）：")
+    if market_regime == "bear":
+        # 用「成」不用「%」：跟老師原話一致，也跟 suggested_exposure=30
+        # （只留三成）講的是同一件事，不要再出現會互相打架的兩個數字。
+        # 留的區間是從「出幾成」推回來的：老師講的是「**至少**出7成」，
+        # 所以留的上限＝10-7=3成、下限再嚴一成＝2成，合起來「只留2~3成」。
+        # （寫反過一次：10-7=3 當下限會變成「留3~4成」＝出6~7成，比老師說的鬆。）
+        pct = cfg["bear_regime_reduce_pct"]
+        return (base + f"**大盤處於空頭架構**，建議出掉{pct * 10:.0f}成"
+                       f"（只留{9 - pct * 10:.0f}~{10 - pct * 10:.0f}成觀察），"
+                       "不要抱著「一定要留一半」的執念——2026-12-26課程SLS案例："
+                       "17~18元只出一半，隨後跳空急殺灌破平均成本")
+    pct = cfg["default_reduce_pct"]
+    return (base + f"建議先減碼{pct:.0%}觀察，不要在均線未破壞前全數出清，"
+            "待均線也轉空再出清剩餘部位")
+
+
+def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str,
+                       market_regime=None) -> Verdict:
     """
     依 SOP 的位階否決邏輯（四關價 → 均線 → MACD → OBV/BBI/MTM）給出
     「買進／加碼／賣出減碼／觀望」結論，而非單純把各指標分數加總後看門檻。
@@ -2659,12 +2694,7 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str) -> Verdict:
     elif volume_bear_confirm_partial:
         # 均線仍偏多，頂背離+OBV只能算「分級減碼」示警，不是全賣確認
         conclusion = "賣出減碼"
-        caveats.append(
-            "頂背離+OBV同步走弱，但生死線仍偏多（均線未破壞），回測（60檔/36個月/"
-            "138筆事件）顯示這類訊號後20日續跌45%、上漲55%，且兩端皆有肥尾"
-            "（最差-47%、最佳+75%）：建議先減碼50%觀察，不要在均線未破壞前全數出清，"
-            "待均線也轉空再出清剩餘部位"
-        )
+        caveats.append(_partial_reduce_caveat(market_regime))
     elif leading_indicator_exit_alert:
         conclusion = "觀望"
         if mtm_alert_active:
