@@ -729,6 +729,24 @@ indicators:
     # 尚未重新驗證。
     period: 12
     applicable_timeframes: ["60分", "5分"]
+    daily_alert_enabled: false
+    # 2026-12-26聯合課程（但丁老師）現場校準參數時明講：「CCI參數全部統一
+    # 設定為12，**且日線週期較準，60分線較看不出來**」。而上面那份清單正好
+    # 相反——只在他說看不出來的週期上用，他說準的日線反而沒用。
+    # ⚠️ 跟上方2026-12-10記的那個落差是**兩件不同的事**：那條是「門檻」
+    #   （老師說看勾頭就好、不必等交叉±100，程式用±100折返），這條是
+    #   「週期」（用在哪幾個週期上）。兩條各自獨立、都還沒回測。
+    # 預設false＝維持現狀（日線完全不觸發CCI示警），因為把「日」納入會讓
+    # cci_exit_alert在日線觸發、經watch_rules.cci_exit_alert_downgrade
+    # **直接把結論降級成觀望**，那是會改變每日判讀結果的事。照本repo慣例
+    # （gap_levels.resistance_participates_in_scoring／mtm.cross_mode／
+    # exposure_rules.kd365_divergence_triggers_50）先開關＋回測，不因為
+    # 課程講了就改預設值。
+    # 設true時「日」會同時納入兩個地方（由sop_decision._cci_timeframes()
+    # 統一供應，不讓兩邊分岔）：①_step5b_cci的示警 ②scoring.mode=
+    # "weighted_48_20_20"指標組的1/3權重。
+    # 回測：test_cci_daily_alert_backtest.py（需FinMind額度，尚未跑）。
+    # 單元測試（開關本身）：test_cci_daily_alert_switch.py。
     signal_threshold: 100      # 突破後折返穿越 ±100 視為轉折訊號
     extreme_threshold: 200     # 突破 ±200 視為極端訊號，需特別關注（僅提示，不變更結論）
     lookback_bars: 3           # 檢查近幾根K棒是否曾站上+100或跌破-100後折返（比照MTM的lookback_bars）

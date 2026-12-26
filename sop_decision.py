@@ -997,6 +997,20 @@ def _step5_mtm(df: pd.DataFrame, tf: str, latest: pd.Series, reasons: List[str])
 # 不升級，真正要買進仍須四關價/均線/MACD/量能同步確認）。
 # 極端值（|CCI|>200）只附加提示，不改變結論。
 # ------------------------------------------------------------------
+def _cci_timeframes() -> set:
+    """CCI 目前適用的週期。日線由 daily_alert_enabled 這個對照開關決定，
+    預設不含——見 sop_rules.yaml indicators.cci 區塊的說明。
+
+    示警（_step5b_cci）與加權計分（_weighted_score_48_20_20）都從這裡拿，
+    兩邊分岔的話加權模式會把一個永遠是 0 的 cci_bias 算進 1/3 權重。
+    """
+    cfg = RULES["indicators"]["cci"]
+    tfs = set(cfg.get("applicable_timeframes", []))
+    if cfg.get("daily_alert_enabled"):
+        tfs.add("日")
+    return tfs
+
+
 def _step5b_cci(df: pd.DataFrame, tf: str, latest: pd.Series, reasons: List[str],
                  caveats: List[str]) -> tuple:
     """回傳 (cci_exit_alert: bool, cci_bias: float)。
@@ -1006,7 +1020,7 @@ def _step5b_cci(df: pd.DataFrame, tf: str, latest: pd.Series, reasons: List[str]
     新門檻（+1/-1/0），不計入既有的legacy score公式。
     """
     cfg = RULES["indicators"]["cci"]
-    if tf not in cfg.get("applicable_timeframes", []) or pd.isna(latest.get("CCI")):
+    if tf not in _cci_timeframes() or pd.isna(latest.get("CCI")):
         return False, 0.0
 
     signal_threshold = cfg["signal_threshold"]
@@ -1087,15 +1101,16 @@ def _normalize_bias(raw_bias: float, max_abs: float) -> float:
 def _weighted_score_48_20_20(four_key_bias: float, ma_bias: float, macd_bias: float,
                               kd365_bias: float, cci_bias: float, tf: str, cfg: dict) -> float:
     """依均線48%／四關價20%／指標組20%計算score。指標組在CCI不適用的
-    週期（週/日，見sop_rules.yaml indicators.cci.applicable_timeframes）
-    只用MACD+KD平均，60分/5分才併入CCI做三項平均。
+    週期只用MACD+KD平均，適用的週期才併入CCI做三項平均。適用週期由
+    _cci_timeframes() 供應（預設60分/5分；日線看 indicators.cci.
+    daily_alert_enabled 這個對照開關，預設關）。
     """
     norm_ma = _normalize_bias(ma_bias, cfg["ma_bias_max_abs"])
     norm_four_key = _normalize_bias(four_key_bias, cfg["four_key_bias_max_abs"])
     norm_macd = _normalize_bias(macd_bias, cfg["macd_bias_max_abs"])
     norm_kd = _normalize_bias(kd365_bias, cfg["kd365_bias_max_abs"])
 
-    if tf in RULES["indicators"]["cci"].get("applicable_timeframes", []):
+    if tf in _cci_timeframes():
         norm_cci = _normalize_bias(cci_bias, cfg["cci_bias_max_abs"])
         indicator_group = (norm_macd + norm_kd + norm_cci) / 3
     else:
