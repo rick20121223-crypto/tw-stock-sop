@@ -98,8 +98,22 @@ class SignalRow:
     signal: str                       # classify_final 的四個桶之一
     close: float                      # 實際（未還原）收盤價
     stop_loss: Optional[float] = None
-    avg_trade_value_20d: float = 0.0   # 同日訊號太多時的排序依據
+    avg_trade_value_20d: float = 0.0   # 同日訊號太多時的排序依據（預設鍵）
+    # 20日報酬率（還原序列、只到 as_of），priority.sort_key="momentum_20d"
+    # 時的排序依據。預設 0.0 代表「沒算」——只有回測 runner 會餵，每日
+    # 紙上交易與 pages/ 的呼叫端不傳，那些情境本來就沒有在搶空位。
+    momentum_20d: float = 0.0
     entry_reason_detail: str = ""
+
+
+# priority.sort_key -> 從 SignalRow 取哪個值。2026-12-26 之前這裡是寫死的
+# `row.avg_trade_value_20d`，sort_key 寫什麼都一樣（見
+# test_priority_sort_key.py 的模組 docstring）。查不到的鍵**直接炸**，不要
+# 靜默退回成交值——那會讓實驗以為自己換了排序、其實跑的是對照組。
+_SORT_VALUE_GETTERS = {
+    "avg_trade_value_20d": lambda row: row.avg_trade_value_20d,
+    "momentum_20d": lambda row: row.momentum_20d,
+}
 
 
 @dataclass
@@ -148,7 +162,8 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
                  universe_version: str = "",
                  position_stops: Optional[Dict[str, float]] = None,
                  pending_codes: Optional[set] = None,
-                 min_stop_distance_pct: Optional[float] = None) -> PlanResult:
+                 min_stop_distance_pct: Optional[float] = None,
+                 priority: Optional[Dict] = None) -> PlanResult:
     """把某一天的訊號轉成委託單。純函式：不讀寫任何帳本、不打API。
 
     account：需要有 max_loss_pct / max_position_pct / max_holdings_count
@@ -165,6 +180,10 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
     則會在 FIFO 配對時變成超賣。
     lot_mode：不傳就從 paper_trading.yaml 的 lot_handling.mode 讀（設定檔
     是單一來源，呼叫端不要各自寫死）。
+    priority：{"sort_key": ..., "descending": ...}，同日訊號搶空位時的排序
+    依據。不傳就從 trading_rules.yaml 的 priority 讀（設定檔是單一來源，
+    跟 lot_mode / min_stop_distance_pct 同一個做法）。回測要跑排序對照時
+    由呼叫端傳入，不改設定檔——設定檔改掉的話對照組就不可重現了。
     min_stop_distance_pct：不傳就從 trading_rules.yaml 的
     risk_guard.min_stop_distance_pct 讀（同上，設定檔是單一來源）。停損價離
     進場價太近的候選會被刷掉、記成 stop_too_close——跟「根本沒停損價」的
@@ -179,6 +198,8 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
         lot_mode = PAPER_TRADING["lot_handling"]["mode"]
     if min_stop_distance_pct is None:
         min_stop_distance_pct = TRADING_RULES["risk_guard"]["min_stop_distance_pct"]
+    if priority is None:
+        priority = _PRIORITY
 
     held = {p.code: p for p in positions}
     stops = position_stops or {}
@@ -235,9 +256,15 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
     if not buy_rows:
         return result
 
+    sort_key = priority["sort_key"]
+    if sort_key not in _SORT_VALUE_GETTERS:
+        raise KeyError(
+            f"priority.sort_key={sort_key!r} 不是認得的排序依據，"
+            f"可用的有 {sorted(_SORT_VALUE_GETTERS)}")
+    get_sort_value = _SORT_VALUE_GETTERS[sort_key]
     ranked = prioritize_candidates(
-        [{"row": r, _PRIORITY["sort_key"]: r.avg_trade_value_20d} for r in buy_rows],
-        sort_key=_PRIORITY["sort_key"], descending=_PRIORITY["descending"],
+        [{"row": r, sort_key: get_sort_value(r)} for r in buy_rows],
+        sort_key=sort_key, descending=priority["descending"],
     )
 
     remaining_cash = cash

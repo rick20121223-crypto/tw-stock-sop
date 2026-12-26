@@ -150,6 +150,11 @@ def _parse_args():
     p.add_argument("--rebuild-universe-snapshot", action="store_true",
                     help="重建 liquidity 股票池快照並寫進 data/（會換掉整個實驗的樣本，"
                           "平常重跑不要下這個）")
+    p.add_argument("--priority-sort-key", default=None,
+                    choices=tuple(pe._SORT_VALUE_GETTERS),
+                    help="同日訊號搶部位空位時的排序依據（預設讀 trading_rules.yaml 的 "
+                         "priority.sort_key＝成交值）。momentum_20d＝照20日報酬率排，"
+                         "對應2026-12-26課程「挑技術面最強勢的領漲股」")
     p.add_argument("--token", default=None, help="FinMind token（預設讀 FINMIND_TOKEN）")
     return p.parse_args()
 
@@ -299,7 +304,8 @@ def _adj_factor(df_day_slice) -> float:
 
 
 def _replay(dates, signals_for, price_lookup, account, initial_capital: float,
-             costs: dict, universe_version: str = "") -> dict:
+             costs: dict, universe_version: str = "",
+             priority: dict = None) -> dict:
     """逐日回放：①算當下淨值 ②取這天的訊號 ③下單 ④**只用「到今天為止」的
     交易日**去試成交 ⑤成交當天入帳 ⑥記下當天收盤後的淨值快照。
 
@@ -347,7 +353,8 @@ def _replay(dates, signals_for, price_lookup, account, initial_capital: float,
                                positions, signals_for(as_of),
                                universe_version=universe_version,
                                position_stops=_position_stops(all_fills, positions),
-                               pending_codes={o.code for o in pending})
+                               pending_codes={o.code for o in pending},
+                               priority=priority)
         for sk in plan.skipped:
             key = sk["binding_constraint"]
             skipped_counts[key] = skipped_counts.get(key, 0) + 1
@@ -504,6 +511,8 @@ def _signal_rows(ctx: dict, as_of: str) -> list:
             "close": float(actual["close"]),
             "stops": stops,
             "turnover": _avg_trade_value(ctx["price_tables"], code, as_of),
+            # day_slice 已經被 evaluate_as_of 切到 as_of，所以這裡天生沒有前視
+            "momentum": _momentum_20d(day_slice),
             "detail": result["最終建議"],
         })
     ctx["signal_rows"][as_of] = rows
@@ -513,7 +522,8 @@ def _signal_rows(ctx: dict, as_of: str) -> list:
 def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage_pct: float,
         initial_capital: float, signal_price: str = "adjusted",
         measure_basis_diff: bool = False, universe: str = "core",
-        universe_top_n: int = 100, ctx: dict = None) -> dict:
+        universe_top_n: int = 100, ctx: dict = None,
+        priority_sort_key: str = None) -> dict:
     """跑一組情境。ctx 不給就自己建一份（單組情境時這樣最簡單）；要跑多組
     情境的呼叫端請自己 prepare_context() 一次、每組都傳同一個 ctx 進來，
     否則同一份判讀會被重算 N 遍（見 prepare_context 的 docstring）。"""
@@ -534,11 +544,17 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
         return [pe.SignalRow(code=r["code"], name=r["name"], signal=r["signal"],
                               close=r["close"], stop_loss=r["stops"][stop_scenario],
                               avg_trade_value_20d=r["turnover"],
+                              momentum_20d=r["momentum"],
                               entry_reason_detail=r["detail"])
                  for r in _signal_rows(ctx, as_of)]
 
+    # 排序依據：不給就用 trading_rules.yaml 的預設（成交值）。跑排序對照時
+    # 由這裡傳下去，**不改設定檔**——改掉的話對照組就不可重現了。
+    priority = None if priority_sort_key is None else {
+        "sort_key": priority_sort_key, "descending": pe._PRIORITY["descending"]}
     replayed = _replay(dates, _signals_for, price_lookup, account, initial_capital, costs,
-                        universe_version=_universe_version(mode, universe))
+                        universe_version=_universe_version(mode, universe),
+                        priority=priority)
     all_fills = replayed["fills"]
     exit_reasons = replayed["exit_reasons"]
     skipped_counts = replayed["skipped"]
@@ -602,6 +618,8 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
         equity_curve=equity_curve)
     return {
         "mode": mode, "stop_scenario": stop_scenario, "slippage_pct": slippage_pct,
+        # 排序依據要記進結果，報告才分得出「動能排序那一組」是哪一組
+        "priority_sort_key": priority_sort_key or pe._PRIORITY["sort_key"],
         "initial_capital": initial_capital,
         "dates": dates, "fills": all_fills, "closed": closed, "stats": stats,
         "gate": gate, "equity_curve": equity_curve, "final_equity": final_equity,
@@ -708,6 +726,35 @@ def _avg_trade_value(price_tables, code, as_of):
     return float(row.avg_trade_value_20d) if row is not None else 0.0
 
 
+MOMENTUM_BARS = 20
+
+
+def _momentum_20d(df_day_slice) -> float:
+    """20 日報酬率，給 priority.sort_key="momentum_20d" 當排序鍵。
+
+    ⚠️ 前視：這個函式只認得傳進來的那段序列，呼叫端必須餵**已經切到 as_of**
+    的那份（_signal_rows 用的是 evaluate_as_of 回傳的「原始資料」，天生就切
+    好了）。見 test_priority_momentum_no_lookahead.py。
+
+    用**訊號序列**（預設還原權息）算，不是未還原價：配息股的除息缺口會讓
+    報酬憑空少一截，照那個排序等於系統性地把配息股排到後面。這跟停損價的
+    算法同一個選擇——指標與強弱都在還原尺度上，只有成交價與損益用實際價。
+    （所以 --signal-price raw 時這個值會含缺口，跟那個模式的其他數字一樣。）
+
+    不夠 MOMENTUM_BARS+1 根 K 棒（上市未滿 20 個交易日的新股）回 0.0 排最後，
+    不要用現有根數硬算一個看起來很強的數字去跟老股搶空位。分母 0/NaN 同理
+    ——inf/NaN 混進排序鍵的話，排序結果會變成「看起來正常」的垃圾。
+    """
+    closes = df_day_slice["close"]
+    if len(closes) < MOMENTUM_BARS + 1:
+        return 0.0
+    base = closes.iloc[-(MOMENTUM_BARS + 1)]
+    last = closes.iloc[-1]
+    if pd.isna(base) or pd.isna(last) or float(base) == 0.0:
+        return 0.0
+    return float(last) / float(base) - 1.0
+
+
 def _print_summary(r: dict) -> None:
     s, g = r["stats"], r["gate"]
     print("=" * 72)
@@ -717,6 +764,9 @@ def _print_summary(r: dict) -> None:
     print(f"股票池 {r['universe']}"
           + ("（核心持股，⚠️ 有存活者偏誤）" if r["universe"] == "core"
              else "（回測起日的流動性前N名，上市，整段不換股）"))
+    print(f"同日搶空位的排序依據 {r['priority_sort_key']}"
+          + ("（20日均成交值，預設）" if r["priority_sort_key"] == "avg_trade_value_20d"
+             else "（20日報酬率，強弱排序）"))
     if r["dates"]:
         print(f"標的 {r['codes']} 檔　交易日 {len(r['dates'])} 天"
               f"（{r['dates'][0]} ~ {r['dates'][-1]}）")
@@ -850,7 +900,8 @@ if __name__ == "__main__":
                           signal_price=args.signal_price,
                           measure_basis_diff=args.measure_price_basis_diff,
                           universe=args.universe,
-                          universe_top_n=args.universe_top_n, ctx=ctx)
+                          universe_top_n=args.universe_top_n, ctx=ctx,
+                          priority_sort_key=args.priority_sort_key)
             result["stop_scenario"] = stop or "default"
             _print_summary(result)
             _write_outputs(result)
