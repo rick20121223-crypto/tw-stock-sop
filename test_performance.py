@@ -20,6 +20,9 @@ from performance import (
     compute_pending_dividend_cash,
     compute_positions,
     compute_stats,
+    benchmark_equity_curve,
+    exposure_matched_return,
+    exposure_series,
     match_fifo,
 )
 
@@ -826,6 +829,103 @@ class TestGateUsesDailyEquity(unittest.TestCase):
         self.assertIsNone(result.max_drawdown_pct)
         self.assertFalse(result.max_drawdown_ok)
         self.assertFalse(result.passed)
+
+
+class TestExposureSeries(unittest.TestCase):
+    """每日「持股市值 ÷ 淨值」。回測的期間報酬分母含閒置現金（那是誠實的），
+    但要分得出「判讀挑得準不準」與「根本沒把錢投出去」，就需要這個比例。"""
+
+    def _daily(self, rows):
+        from performance import DailyEquity
+        return [DailyEquity(account_id="bt", equity_date=d, cash=cash,
+                            positions_value=pv, total_equity=cash + pv,
+                            cumulative_pnl=0.0)
+                for d, cash, pv in rows]
+
+    def test_ratio_is_positions_over_total_equity(self):
+        daily = self._daily([(date(2026, 1, 2), 700_000.0, 300_000.0),
+                             (date(2026, 1, 3), 400_000.0, 600_000.0)])
+        self.assertEqual(exposure_series(daily),
+                         [(date(2026, 1, 2), 0.3), (date(2026, 1, 3), 0.6)])
+
+    def test_all_cash_is_zero_not_missing(self):
+        daily = self._daily([(date(2026, 1, 2), 1_000_000.0, 0.0)])
+        self.assertEqual(exposure_series(daily), [(date(2026, 1, 2), 0.0)])
+
+    def test_non_positive_equity_is_skipped_not_divided_by_zero(self):
+        daily = self._daily([(date(2026, 1, 2), 0.0, 0.0)])
+        self.assertEqual(exposure_series(daily), [])
+
+
+class TestBenchmarkEquityCurve(unittest.TestCase):
+    """把 0050 的價格序列換算成「同樣 100 萬買進並抱著」的每日淨值曲線，
+    才能用跟策略同一個 max_drawdown_from_equity 口徑去量它的回撤。"""
+
+    SERIES = [(date(2026, 1, 2), 100.0), (date(2026, 1, 5), 120.0),
+              (date(2026, 1, 6), 90.0)]
+
+    def test_curve_starts_at_initial_capital_and_scales_with_price(self):
+        curve = benchmark_equity_curve(self.SERIES,
+                                       [date(2026, 1, 2), date(2026, 1, 5), date(2026, 1, 6)],
+                                       1_000_000.0)
+        self.assertEqual(curve[0], (date(2026, 1, 2), 1_000_000.0))
+        self.assertAlmostEqual(curve[1][1], 1_200_000.0)
+        self.assertAlmostEqual(curve[2][1], 900_000.0)
+
+    def test_drawdown_uses_the_same_yardstick_as_the_strategy(self):
+        curve = benchmark_equity_curve(self.SERIES,
+                                       [date(2026, 1, 2), date(2026, 1, 5), date(2026, 1, 6)],
+                                       1_000_000.0)
+        dd = max_drawdown_from_equity(curve)
+        self.assertAlmostEqual(dd.pct, 0.25)  # 120 -> 90 是占峰值 25%
+        self.assertEqual((dd.peak_date, dd.trough_date), (date(2026, 1, 5), date(2026, 1, 6)))
+
+    def test_a_date_without_a_quote_uses_the_last_one_on_or_before(self):
+        curve = benchmark_equity_curve(self.SERIES, [date(2026, 1, 2), date(2026, 1, 3)],
+                                       1_000_000.0)
+        self.assertEqual(curve[1], (date(2026, 1, 3), 1_000_000.0))
+
+    def test_empty_series_gives_an_empty_curve(self):
+        self.assertEqual(benchmark_equity_curve([], [date(2026, 1, 2)], 1_000_000.0), [])
+
+
+class TestExposureMatchedReturn(unittest.TestCase):
+    """「同投入比例的 0050」：每天只把當時實際投入的比例投進 0050、其餘現金
+    0%，逐日複利。用來把「判讀挑股票的能力」跟「錢根本沒投出去」分開——
+    策略只投 40% 卻要跟 100% 投入的 0050 比，差距有一部分純粹是投入比例。"""
+
+    SERIES = [(date(2026, 1, 2), 100.0), (date(2026, 1, 5), 110.0),
+              (date(2026, 1, 6), 121.0)]
+
+    def test_full_exposure_equals_the_benchmark_itself(self):
+        exposure = [(date(2026, 1, 2), 1.0), (date(2026, 1, 5), 1.0), (date(2026, 1, 6), 1.0)]
+        # 第一天沒有「前一日部位」，所以第一段報酬吃不到——用 1.0 的曝險
+        # 從第二天開始複利，結果等於 0050 從第一天到最後一天的報酬
+        self.assertAlmostEqual(exposure_matched_return(exposure, self.SERIES),
+                               121.0 / 100.0 - 1, places=9)
+
+    def test_zero_exposure_earns_nothing(self):
+        exposure = [(date(2026, 1, 2), 0.0), (date(2026, 1, 5), 0.0), (date(2026, 1, 6), 0.0)]
+        self.assertAlmostEqual(exposure_matched_return(exposure, self.SERIES), 0.0)
+
+    def test_half_exposure_earns_half_of_each_daily_move(self):
+        exposure = [(date(2026, 1, 2), 0.5), (date(2026, 1, 5), 0.5), (date(2026, 1, 6), 0.5)]
+        expected = (1 + 0.5 * 0.10) * (1 + 0.5 * 0.10) - 1
+        self.assertAlmostEqual(exposure_matched_return(exposure, self.SERIES), expected, places=9)
+
+    def test_uses_the_previous_days_exposure_not_the_same_day(self):
+        """當天的部位是當天收盤後才成立的（成交記在當天收盤價），拿它去乘
+        **同一天**的報酬等於用了當天才知道的資訊。必須用前一日的曝險。"""
+        exposure = [(date(2026, 1, 2), 0.0), (date(2026, 1, 5), 1.0), (date(2026, 1, 6), 1.0)]
+        # 1/5 那段用 1/2 的曝險(0) -> 0%；1/6 那段用 1/5 的曝險(1.0) -> +10%
+        self.assertAlmostEqual(exposure_matched_return(exposure, self.SERIES),
+                               121.0 / 110.0 - 1, places=9)
+
+    def test_returns_none_without_enough_data(self):
+        self.assertIsNone(exposure_matched_return([], self.SERIES))
+        self.assertIsNone(exposure_matched_return(
+            [(date(2026, 1, 2), 1.0)], []))
+
 
 
 if __name__ == "__main__":

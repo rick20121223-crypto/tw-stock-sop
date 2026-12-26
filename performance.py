@@ -683,6 +683,79 @@ def max_drawdown_from_equity(equity_curve: Sequence[Tuple[date, float]]) -> Equi
     return worst
 
 
+def exposure_series(daily: Sequence[DailyEquity]) -> List[Tuple[date, float]]:
+    """每日「持股市值 ÷ 淨值」。
+
+    為什麼需要：期間報酬的分母含閒置現金（那是誠實的——沒投出去的錢也是
+    本金），但那讓「判讀挑得準不準」跟「根本沒把錢投出去」混在同一個數字
+    裡。把投入比例單獨拉出來，才分得開（搭配 exposure_matched_return()）。
+
+    淨值 <= 0 的那幾天直接跳過（不是回 0，也不是除以零）。
+    """
+    out = []
+    for d in daily:
+        if d.total_equity > 0:
+            out.append((d.equity_date, d.positions_value / d.total_equity))
+    return out
+
+
+def benchmark_equity_curve(series: Sequence[Tuple[date, float]],
+                            dates: Sequence[date],
+                            initial_capital: float) -> List[Tuple[date, float]]:
+    """把對照標的（0050）的價格序列換算成「同樣本金買進並抱著」的每日淨值
+    曲線，好讓它可以餵進 max_drawdown_from_equity()——**跟策略同一個口徑**。
+
+    不換算就沒辦法比：放行門檻拿策略的每日淨值回撤去對 15% 上限，卻從來
+    沒有量過 0050 自己的回撤有多少。兩邊要用同一把尺。
+
+    dates 當天沒有報價就沿用之前最近一筆（price_on_or_before），因為個股
+    交易日的聯集可能包含對照標的沒有報價的日子。
+    """
+    if not series or not dates:
+        return []
+    base = price_on_or_before(series, dates[0])
+    if not base:
+        return []
+    curve = []
+    for d in dates:
+        price = price_on_or_before(series, d)
+        if price:
+            curve.append((d, initial_capital * price / base))
+    return curve
+
+
+def exposure_matched_return(exposure: Sequence[Tuple[date, float]],
+                             series: Sequence[Tuple[date, float]]) -> Optional[float]:
+    """「同投入比例的對照標的」報酬：每天只把**當時實際投入的比例**投進
+    對照標的、其餘現金算 0%，逐日複利。
+
+    用途是把兩種落後拆開——策略輸給 0050，有多少是「挑股票挑得不好」、
+    有多少純粹是「平均只投了四成，另外六成躺著領 0%」。這個數字就是
+    「假設判讀毫無選股能力、只是照同樣的節奏把同樣比例的錢丟進 0050」
+    會拿到的報酬。策略贏過它＝選股有加值；輸給它＝連丟 0050 都不如。
+
+    ⚠️ 用**前一日**的曝險去乘**當日**的報酬。當天的部位是當天收盤後才成立
+    的（成交記在當天收盤價），拿它去乘同一天的報酬等於用了當天才知道的
+    資訊——那會讓這個對照偏向策略。第一天沒有前一日，所以第一段報酬一律
+    吃不到（等同開盤時滿手現金，本來就是事實）。
+
+    資料不足（任一邊是空的）回 None，不是 0.0——門檻那邊要分得出
+    「沒有報酬」跟「沒有資料」。
+    """
+    if not exposure or not series:
+        return None
+    growth = 1.0
+    prev_price = price_on_or_before(series, exposure[0][0])
+    for i in range(1, len(exposure)):
+        price = price_on_or_before(series, exposure[i][0])
+        if not price or not prev_price:
+            continue
+        weight = exposure[i - 1][1]      # 前一日的曝險
+        growth *= 1 + weight * (price / prev_price - 1)
+        prev_price = price
+    return growth - 1
+
+
 def check_live_trading_gate(stats: PerformanceStats, base_equity: float,
                              portfolio_return: Optional[float],
                              benchmark_return: Optional[float],

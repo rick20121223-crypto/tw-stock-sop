@@ -89,6 +89,9 @@ from multi_timeframe_check import evaluate_as_of, load_frames, timeframe_status
 from performance import (
     COSTS,
     Fill,
+    benchmark_equity_curve,
+    exposure_matched_return,
+    exposure_series,
     price_on_or_before,
     check_live_trading_gate,
     compute_daily_equity,
@@ -540,6 +543,9 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
     exit_reasons = replayed["exit_reasons"]
     skipped_counts = replayed["skipped"]
     equity_curve = [(d.equity_date.isoformat(), d.total_equity) for d in replayed["daily"]]
+    # 投入比例要用每日快照的 positions_value / total_equity，equity_curve 只留了
+    # 淨值、算不出來，所以另外從 daily 取（見 performance.exposure_series）。
+    exposure = exposure_series(replayed["daily"])
 
     closed = match_fifo(all_fills)
     stats = compute_stats(closed)
@@ -570,11 +576,22 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
             return None
         return last / first - 1
 
+    # 0050 自己的每日淨值回撤：放行門檻拿策略的回撤去對 15% 上限，卻從來沒有
+    # 量過對照標的的回撤有多少。用**同一個** max_drawdown_from_equity 口徑。
+    day_dates = [date.fromisoformat(d) for d in dates]
+    benchmark_dd = max_drawdown_from_equity(
+        benchmark_equity_curve(benchmark["total_return"], day_dates, initial_capital))
     comparison = {
         "window": window,
         "portfolio_return": portfolio_return,
         "benchmark_return": _benchmark_return(benchmark["total_return"]),
         "benchmark_return_price_only": _benchmark_return(benchmark["price_only"]),
+        "benchmark_drawdown_pct": benchmark_dd.pct,
+        "avg_exposure": (sum(w for _, w in exposure) / len(exposure)) if exposure else None,
+        "max_exposure": max((w for _, w in exposure), default=None),
+        # 同投入比例的 0050：把「選股能力」與「錢沒投出去」分開（見那個函式）
+        "exposure_matched_return": exposure_matched_return(
+            exposure, benchmark["total_return"]),
     }
     gate = check_live_trading_gate(
         stats, initial_capital,
@@ -588,6 +605,9 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
         "initial_capital": initial_capital,
         "dates": dates, "fills": all_fills, "closed": closed, "stats": stats,
         "gate": gate, "equity_curve": equity_curve, "final_equity": final_equity,
+        # 逐日曝險（持股市值÷淨值）。comparison 只放平均/最高兩個純量，逐日
+        # 序列留在這裡給報告與事後查核用——值本來就算好了，不是多算一次。
+        "exposure": exposure,
         "skipped": skipped_counts, "errors": errors, "data_gaps": ctx["data_gaps"],
         "codes": len(loaded), "signal_price": signal_price,
         "comparison": comparison, "universe": universe,
@@ -733,6 +753,18 @@ def _print_summary(r: dict) -> None:
         px_text = f"（純價格 {px:+.2%}）" if px is not None else ""
         print(f"同期間對照　策略 {pr:+.2%}　vs 0050含息 {br:+.2%}{px_text}"
               f"　（{cmp['window'][0]} ~ {cmp['window'][1]}，同一個視窗）")
+        bdd = cmp.get("benchmark_drawdown_pct")
+        if bdd is not None:
+            print(f"　　0050 含息的每日淨值回撤 {bdd:.2%}（跟策略同一個口徑）")
+        avg_e, max_e = cmp.get("avg_exposure"), cmp.get("max_exposure")
+        if avg_e is not None:
+            print(f"　　投入比例　平均 {avg_e:.1%}　最高 {max_e:.1%}"
+                  "（每日持股市值÷淨值）")
+        emr = cmp.get("exposure_matched_return")
+        if emr is not None:
+            verdict = "選股有加值" if pr > emr else "連照同樣比例丟0050都不如"
+            print(f"　　同投入比例的0050 {emr:+.2%}　→ 策略 {pr:+.2%}，{verdict}"
+                  "（把「選股能力」與「錢沒投出去」分開）")
         benchmark_mark = "✓" if g.beats_benchmark else "✗"
     print(f"放行門檻：{g.status}（筆數{'✓' if g.trade_count_ok else '✗'}　"
           f"回撤{'✓' if g.max_drawdown_ok else '✗'}　贏0050{benchmark_mark}）")
