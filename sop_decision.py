@@ -19,6 +19,7 @@
 """
 
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -34,7 +35,13 @@ from stock_core import (
     normalize_timeframe,
 )
 
-_RULES_PATH = Path(__file__).with_name("sop_rules.yaml")
+# SOP_RULES_PATH 可以釘住另一份規則設定，給「規則變體」的回測用——
+# 否則要測舊規則就得改 sop_rules.yaml，那幾個小時內線上 Dashboard 與通知信
+# 也會跟著變，中途忘了改回來還會悄悄回退（見 test_sop_rules_path_override.py）。
+# 路徑打錯時 open() 會丟 FileNotFoundError，不會靜默退回線上設定——那會讓
+# 整趟回測以為自己在測 A、其實測的是 B。
+_RULES_PATH = Path(os.environ.get("SOP_RULES_PATH")
+                   or Path(__file__).with_name("sop_rules.yaml"))
 
 
 def _load_rules() -> dict:
