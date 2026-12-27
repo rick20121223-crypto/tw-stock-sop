@@ -888,7 +888,8 @@ def _step_kd365(df: pd.DataFrame, tf: str, latest: pd.Series,
 # Step 4：量能驗證（日/週/60分用 OBV，5分因OBV易鈍化改用BBI）
 # ------------------------------------------------------------------
 def _step4_volume(df: pd.DataFrame, tf: str, latest: pd.Series, macd_bearish_divergence: bool,
-                   reasons: List[str], caveats: List[str]) -> tuple:
+                   reasons: List[str], caveats: List[str],
+                   resistance_levels=None) -> tuple:
     """回傳 (volume_bias: float, volume_bear_confirm: bool)
     volume_bear_confirm=True 代表「MACD背離 + 量能同步走壞」，才是真正可信的頂背離。
     """
@@ -919,8 +920,22 @@ def _step4_volume(df: pd.DataFrame, tf: str, latest: pd.Series, macd_bearish_div
 
     obv_slope = ma_slope(df, "OBV_MA", lookback=slope_lookback)
     if obv_slope == "上揚":
-        volume_bias += cfg["rising_bonus"]
-        reasons.append("OBV 均線上揚，量能同步價格")
+        # 價格確認閘門（2026-12-27，預設關）：老師的量價比對——量衝出來但
+        # 價格推不動（上方還有左側平台壓力沒過）就是「有人在調節先跑了」，
+        # 不該給加分。resistance_levels=None（算不出平台）時 fall back 成
+        # 給分＝維持原行為。見 sop_rules.yaml indicators.volume。
+        blocked = (cfg.get("price_confirm_gate", False)
+                   and resistance_levels is not None
+                   and any(r > latest["close"] for r, _src in resistance_levels))
+        if blocked:
+            caveats.append(
+                "⚠️ OBV 均線上揚但價格**推不動**（上方仍有左側平台壓力未過）："
+                "依但丁老師課程，量衝出來而價格沒創高代表有人在調節先跑了，"
+                "不視為量價同步，本次不給量能加分"
+            )
+        else:
+            volume_bias += cfg["rising_bonus"]
+            reasons.append("OBV 均線上揚，量能同步價格")
     elif obv_slope == "下彎":
         volume_bias += cfg["falling_penalty"]
         reasons.append("OBV 均線下彎，量能未同步價格")
@@ -2605,8 +2620,14 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str,
             df, tf, latest, reasons, caveats)
     else:
         kd365_bias, kd365_cross_down, kd365_bearish_divergence = 0.0, False, False
+    _volume_cfg = RULES["indicators"]["volume"]
+    _obv_resistances = None
+    if _volume_cfg.get("price_confirm_gate", False):
+        _lv = _find_platform_support_resistance(df, tf, latest)
+        _obv_resistances = _lv[1] if _lv else None
     volume_bias, volume_bear_confirm = _step4_volume(
-        df, tf, latest, macd_bearish_divergence, reasons, caveats)
+        df, tf, latest, macd_bearish_divergence, reasons, caveats,
+        resistance_levels=_obv_resistances)
     mtm_exit_alert = _step5_mtm(df, tf, latest, reasons)
     cci_exit_alert, cci_bias = _step5b_cci(df, tf, latest, reasons, caveats)
 
