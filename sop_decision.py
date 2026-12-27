@@ -2244,6 +2244,25 @@ def _trial_entry_override(tf: str, key_ma_down_veto: bool, other_hard_sell: bool
                 and indicator_turn and not extreme_deviation)
 
 
+def _platform_priority_override(key_ma_down_veto: bool, other_hard_sell: bool,
+                                 platform_held: bool, trial_entry: bool) -> bool:
+    """收盤守住左側平台時，要不要擋掉「單憑生死線下彎且跌破」的賣出減碼。
+
+    老師的出場條件是「平台**過不去** **且** 跌破關鍵均線」——是「且」。本程式
+    一直當成「或」，所以 515 筆「守住平台但均線下彎」的衝突案例裡有 470 筆被
+    判成賣出減碼。見 sop_rules.yaml indicators.left_side_platform。
+
+    擋掉之後結論改成**觀望**不是買進：平台守住只代表賣出條件還沒湊齊，要進場
+    得走 entry_rules.trial（另外要求假跌破站回＋指標轉強）。試單已經成立時這條
+    不插手，否則兩條規則同時改結論會變成誰後跑誰贏。
+    """
+    if not RULES["indicators"]["left_side_platform"].get("priority_over_key_ma", False):
+        return False
+    if trial_entry or not key_ma_down_veto or other_hard_sell:
+        return False
+    return bool(platform_held)
+
+
 def _detect_ma120_second_leg(df: pd.DataFrame, tf: str) -> bool:
     cfg = RULES["indicators"]["ma120_second_leg"]
     if tf not in cfg.get("applicable_timeframes", ["日"]):
@@ -2722,8 +2741,15 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str,
         tf, key_ma_down_veto, other_hard_sell, trial_support,
         trial_held_open, trial_indicator_turn, extreme_deviation)
 
+    # ---- 平台優先（2026-12-27）：老師的出場條件是「平台過不去**且**跌破
+    # 關鍵均線」。平台還守著時，生死線那一半不能單獨判賣出減碼。----
+    platform_held_now = _held_platform_support(df, latest, platform_support_levels) is not None
+    platform_priority = _platform_priority_override(
+        key_ma_down_veto, other_hard_sell, platform_held_now, trial_entry)
+
     hard_sell = (
-        (key_ma_down_veto and sell_cfg.get("key_ma_down_veto", True) and not trial_entry)
+        (key_ma_down_veto and sell_cfg.get("key_ma_down_veto", True)
+         and not trial_entry and not platform_priority)
         or other_hard_sell
     )
     # 待驗證（2026-10-08）：test_leading_indicator_protective_value.py用13檔
@@ -2901,6 +2927,20 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str,
             "等更好的價位或轉折再接回"
         )
 
+    # ---- 平台優先的最終改判（2026-12-27）----
+    # 跟試單同一個位置（所有降級閘門之後）。解開 hard_sell 之後 score 門檻仍然
+    # 可能把它判回賣出減碼（守住平台但均線全在上方時 score 本來就是負的），
+    # 所以要明確改判成觀望。刻意**不是**買進——見 _platform_priority_override。
+    if platform_priority and conclusion == "賣出減碼":
+        held = _held_platform_support(df, latest, platform_support_levels)
+        conclusion = "觀望"
+        caveats.append(
+            f"🧱 平台優先：生死線 {KEY_MA[tf]} 已下彎且股價在其下，但收盤仍守住左側"
+            f"{held[1] if held else '平台'}支撐約 {held[0]:.2f}——依但丁老師2026-12-26課程，"
+            "出場條件是「平台過不去**且**跌破關鍵均線」，兩者皆成立才出場。"
+            "目前只成立一半，降為觀望而非賣出減碼；平台一破就依原規則出場"
+        )
+
     # ---- 特殊情境：大跌測到半年線(MA120)第二隻腳未破，只在非賣出/加碼時提示 ----
     if ma120_second_leg and RULES["special_notes"].get("ma120_second_leg_hint", True) \
             and conclusion not in ("賣出減碼", "加碼"):
@@ -2938,6 +2978,9 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str,
     kd365_macd_double_bear = kd365_cross_down and macd_bearish_divergence
     if tf == "週":
         suggested_exposure = None
+    elif platform_priority:
+        # 平台守住＝老師講的「支撐未破」情境，對應 exposure_rules.watch_support_held
+        suggested_exposure = exposure_cfg.get("watch_support_held", 70)
     elif trial_entry:
         # 試單是左側位置的小量進場，不是滿倉買進——用設定的試單比例換算成
         # 曝險建議，不要讓它跟「買進=100」共用一個數字。
