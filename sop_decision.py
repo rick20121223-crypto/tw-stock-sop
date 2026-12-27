@@ -1599,7 +1599,17 @@ def _held_platform_support(df: pd.DataFrame, latest: pd.Series,
                            support_levels: List[Tuple[float, str]],
                            ) -> Optional[Tuple[float, str]]:
     """回傳目前「收盤落在左側平台支撐之上、且貼在容忍帶內（未破）」的那個
-    支撐 (價位, 來源標籤)；沒有就回傳 None。"""
+    支撐 (價位, 來源標籤)；沒有就回傳 None。
+
+    ⚠️ support_levels 可能是 None：_step6_left_side_platform() 在資料長度不足
+    以偵測平台時回傳 (bias, None)。擋在這裡而不是各個呼叫端——2026-12-27
+    新增「平台優先」規則時就是因為新呼叫端沒擋 None，讓 evaluate_timeframe()
+    對資料不足的標的整個 crash（線上 Dashboard 走同一條路）。既有呼叫端靠
+    外層 if 擋住，下一個新增呼叫端的人會再踩一次，所以收斂到這裡。
+    見 test_platform_support_none_guard.py。
+    """
+    if not support_levels:
+        return None
     cfg = RULES["indicators"]["left_side_platform"]
     confirm_bars = cfg.get("confirm_bars", 1)
     tolerance = cfg["tolerance_pct"]
