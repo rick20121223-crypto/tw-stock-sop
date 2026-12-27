@@ -78,6 +78,15 @@ def _build_client():
     if not raw_json:
         print("⚠️ 未設定 GOOGLE_SERVICE_ACCOUNT_JSON")
         return None
+    # 2026-12-27：secret 存錯值（貼成試算表ID、貼到帶 # 的註解行、剪貼簿
+    # 是空的…）時，json.loads 只會丟 "Expecting value: line 1 column 1"，
+    # 看不出存進去的到底是什麼。這裡印「形狀」而非內容——長度足以分辨
+    # （正常的金鑰JSON約2400 bytes，試算表ID是44），而長度與一個布林值
+    # 不會洩漏憑證本身。
+    if not raw_json.lstrip().startswith("{"):
+        print(f"⚠️ GOOGLE_SERVICE_ACCOUNT_JSON 不是 JSON：長度 {len(raw_json)}，"
+              f"未以 '{{' 開頭（金鑰JSON應約2400 bytes；若長度是44，很可能誤貼成試算表ID）")
+        return None
     import gspread
     from google.oauth2.service_account import Credentials
 
