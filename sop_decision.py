@@ -1043,12 +1043,41 @@ def _step5b_cci(df: pd.DataFrame, tf: str, latest: pd.Series, reasons: List[str]
     latest_cci = latest["CCI"]
     confirm_bars = cfg.get("confirm_bars", 1)
 
+    mode = cfg.get("signal_mode", "threshold_foldback")
+    if mode not in ("threshold_foldback", "turn"):
+        raise ValueError(
+            f"indicators.cci.signal_mode={mode!r} 不是認得的判法，"
+            "只接受 'threshold_foldback'（現行）或 'turn'（老師：只看折返）")
+
     if abs(latest_cci) > extreme_threshold:
         direction = "超買" if latest_cci > 0 else "超賣"
         caveats.append(
             f"CCI達極端值{latest_cci:.0f}（{direction}，突破±{extreme_threshold:.0f}），"
             "需特別關注，但非趨勢反轉保證"
         )
+
+    if mode == "turn":
+        # 老師的判法：只看 CCI 線自己的方向折返，不設任何門檻。
+        # 「折返」的定義跟 2026-12-27 釐清的 MTM「勾頭」一致——用 ma_slope
+        # 三態，由下彎/走平轉上揚（或反向）。見 sop_rules.yaml indicators.cci。
+        slope_lookback = RULES["indicators"]["ma_slope"]["lookback"]
+        if len(df) < slope_lookback + 2:
+            return False, 0.0
+        now = ma_slope(df, "CCI", lookback=slope_lookback)
+        before = ma_slope(df.iloc[:-1], "CCI", lookback=slope_lookback)
+        if now == "下彎" and before in ("上揚", "走平"):
+            reasons.append(
+                "⚠️ CCI 向下折返（線自己由上揚/走平轉下彎），短線動能轉弱疑慮，"
+                "比照MTM列入領先指標示警（二線輔助，不凌駕均線/MACD）"
+            )
+            return True, -1.0
+        if now == "上揚" and before in ("下彎", "走平"):
+            caveats.append(
+                "CCI 向上折返（線自己由下彎/走平轉上揚），短線止跌訊號，"
+                "但屬二線輔助指標，不單獨作為買進依據，仍須均線/MACD/支撐同步確認"
+            )
+            return False, 1.0
+        return False, 0.0
 
     recent = df.tail(cfg["lookback_bars"])
     prior = recent["CCI"].iloc[:-1]
