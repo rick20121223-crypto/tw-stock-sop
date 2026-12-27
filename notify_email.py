@@ -957,8 +957,9 @@ def main() -> None:
 
     if is_first_run:
         plain, html = build_first_run_email(today, new_state, basis)
-        print(plain)
         send_email(f"[但丁股票SOP] 通知已啟用（{today}）", plain, html, gmail_address, gmail_app_password)
+        # 刻意不印信件內容（見下方寄出異動通知處的說明）
+        print(f"{today}：已寄出啟用通知信（起始{len(new_state)}檔）。")
         return
 
     # 停損提醒每次都重新檢查（不是比對上次才觸發），要排在早退判斷之前，
@@ -980,8 +981,18 @@ def main() -> None:
     plain, html = build_change_email(today, long_changes, holding_changes,
                                       contract_liability_rising, industry_group_alerts,
                                       stop_loss_alerts, errors, basis)
-    print(plain)
     send_email(f"[但丁股票SOP] 訊號異動通知（{today}）", plain, html, gmail_address, gmail_app_password)
+    # 2026-12-27：這裡原本是 print(plain)，等於把整封信印進 GitHub Actions
+    # 的 run log——而 🛑停損提醒 區塊帶著 data/my_holdings.csv 來的均價、
+    # 現價、虧損%，這個 repo 是公開的，run log 任何人都看得到。信件內容
+    # 本身不變（是寄給使用者自己的），stdout 只留「有沒有寄、各區塊幾筆」
+    # 這種不含個人資料的摘要。見 test_notify_email_stdout_privacy.py。
+    # print 放在 send_email 之後：寄信失敗會直接拋例外，不會先印出「已寄信」。
+    print(f"{today}：已寄信（長期異動{len(long_changes)}筆、"
+          f"大戶異動{len(holding_changes)}筆、"
+          f"合約負債{len(contract_liability_rising)}筆、"
+          f"族群聯動{len(industry_group_alerts)}筆、"
+          f"停損提醒{len(stop_loss_alerts)}筆）。")
 
 
 if __name__ == "__main__":

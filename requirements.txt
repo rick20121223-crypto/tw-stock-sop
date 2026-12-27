@@ -1,9 +1,13 @@
-streamlit
-plotly
-requests
-pandas
-fugle-marketdata
-PyYAML
-youtube-transcript-api
-gspread
-google-auth
+# 2026-12-27 鎖定版本：原本全部沒釘版本，GitHub Actions 每次 pip install
+# 都抓當下最新版，等於排程跑的程式碼相依是浮動的——上游出包或發了破壞性
+# 改版，會在毫無關聯的某天早上讓判讀跑不出來，而且無法重現當天的環境。
+# 要升版就改這裡，並且是一次有意識的 commit。
+streamlit==1.50.0
+plotly==7.1.0
+requests==2.32.5
+pandas==2.3.3
+fugle-marketdata==2.8.0
+PyYAML==6.0.3
+youtube-transcript-api==1.2.6
+gspread==6.2.1
+google-auth==2.63.7

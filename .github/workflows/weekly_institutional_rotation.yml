@@ -17,10 +17,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: "3.11"
 
@@ -38,6 +38,11 @@ jobs:
       - name: 掃Jason聊天記錄近兩週提到的股票，覆寫本週輪替名單
         env:
           FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+          # 2026-12-27：改用服務帳戶讀試算表（原本是打公開的CSV匯出網址、
+          # 靠「知道連結的人都能檢視」）。兩個都沒設時腳本會視為抓取失敗，
+          # 保留上週名單、不覆寫成空的。
+          JASON_SHEET_ID: ${{ secrets.JASON_SHEET_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
         run: python jason_stock_mentions.py rotate
 
       - name: 存TDCC股權分散表本週快照（>400張/>100張/>1000張大戶持股比例，累積歷史用）

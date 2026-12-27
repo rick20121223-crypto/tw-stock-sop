@@ -8,12 +8,22 @@ Jason在群組聊天裡提到的股票，每週輪替觀察清單。
 再被下一次執行覆蓋掉。跟固定清單（STOCK_NAME_MAP）已經有的代碼會被
 排除，確保排出來的都是清單外的新面孔。
 
-資料來源：Google試算表的CSV匯出網址（https://docs.google.com/
-spreadsheets/d/<ID>/export?format=csv），前提是試算表要維持「知道連結
-的人都能檢視」的分享設定──不需要金鑰，但如果之後分享設定被改回
-「僅限特定人」，這裡會抓不到資料（fetch_messages()回傳空list，不會
-讓整週執行掛掉，只是這份輪替名單會是空的）。試算表欄位固定是
-「時間,寄件人,訊息內容」。
+資料來源：Google試算表，欄位固定是「時間,寄件人,訊息內容」。需要兩個
+環境變數／secrets（程式碼與repo裡都不會出現真實值）：
+- `JASON_SHEET_ID`：試算表ID
+- `GOOGLE_SERVICE_ACCOUNT_JSON`：服務帳戶金鑰JSON的完整內容（跟
+  google_sheets_store.py同一把金鑰、同一套建立client的方式）
+
+2026-12-27：原本是打公開的CSV匯出網址（`/export?format=csv`），靠試算表
+維持「知道連結的人都能檢視」。那等於把別人的聊天記錄放在一個只要知道
+網址就能讀的地方，而網址就寫在這個公開repo的程式碼裡。改成服務帳戶讀取
+之後，試算表可以收回成「僅限特定人」、只分享給服務帳戶的email。
+任一個環境變數沒設、或讀取失敗，fetch_messages()一律回傳None（＝抓取
+失敗），呼叫端會保留上週名單、不會把名單洗成空的。
+
+隱私：這裡只把「提到哪些代號」算出來存檔，**不存訊息原文**——
+data/weekly_jason_picks.json 是進版控的（公開repo），只留代號、名稱、
+最後提及日期與提及次數。原文只在記憶體裡走一趟比對就丟掉。
 
 「有沒有提到」用兩種規則做代號比對，因為Jason的訊息型態差異很大：
 1. 短訊息（長度<=SHORT_MSG_THRESHOLD，去掉網址之後）：例如「買些6274」
@@ -31,22 +41,22 @@ spreadsheets/d/<ID>/export?format=csv），前提是試算表要維持「知道�
     python3 jason_stock_mentions.py rotate   # 每週一執行：算最近兩週提到的股票、覆寫輪替名單
 """
 
-import csv
-import io
 import json
+import os
 import re
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
-
-import requests
 
 from stock_core import fetch_finmind
 
 DATA_DIR = Path(__file__).parent / "data"
 WEEKLY_PICKS_FILE = DATA_DIR / "weekly_jason_picks.json"
 
-SHEET_ID = "1VW0m_sH4UE3pEKVp5wQ2hSz3FRMXADNnA11NfozYAzA"
+_SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets.readonly",
+    "https://www.googleapis.com/auth/drive.readonly",
+]
 SENDER_FILTER = "Jason"  # 試算表目前只有Jason的訊息，篩選是防呆，避免以後變成多人群組時混進別人的話
 SOURCE_LABEL = "Jason提及"
 
@@ -59,36 +69,56 @@ _PRICE_RANGE_RE = re.compile(r"\d{3,6}\s*[-~至到]\s*\d{3,6}")  # 例如"1435-1
 _CODE_RE = re.compile(r"(?<!\d)\d{4}(?!\d)")
 
 
-def fetch_messages(sheet_id: str = SHEET_ID, lookback_days: int = LOOKBACK_DAYS) -> Optional[List[dict]]:
+def _build_client():
+    """用`GOOGLE_SERVICE_ACCOUNT_JSON`建立gspread client，沒設定或金鑰
+    格式不對就回傳None（呼叫端視為抓取失敗）。`gspread`/`google-auth`
+    刻意延遲到這裡才import，跟google_sheets_store._build_client()同一套
+    理由：只用其他功能的環境沒裝這兩個套件時，這個模組本身仍可被import。"""
+    raw_json = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "")
+    if not raw_json:
+        return None
+    import gspread
+    from google.oauth2.service_account import Credentials
+
+    credentials = Credentials.from_service_account_info(
+        json.loads(raw_json), scopes=_SCOPES)
+    return gspread.authorize(credentials)
+
+
+def fetch_messages(sheet_id: Optional[str] = None,
+                    lookback_days: int = LOOKBACK_DAYS) -> Optional[List[dict]]:
     """
-    用Google試算表的CSV匯出網址抓訊息（試算表要設定「知道連結的人都能
-    檢視」），只回傳lookback_days天內、寄件人符合SENDER_FILTER的訊息。
+    用服務帳戶讀Google試算表（見模組docstring的兩個環境變數），只回傳
+    lookback_days天內、寄件人符合SENDER_FILTER的訊息。
     回傳 [{time, text}]；「這段期間真的沒有符合的訊息」回傳空list，但
-    「根本抓不到試算表」（網路問題、分享設定被收回、CSV格式解析失敗等）
-    回傳 None——呼叫端要能分辨這兩種情況，不然會把「抓取失敗」誤判成
-    「這週真的沒有任何提及」，把上週好不容易累積的輪替名單洗成空的。
+    「根本抓不到試算表」（沒設環境變數、服務帳戶沒被分享、網路問題、
+    格式解析失敗等）回傳 None——呼叫端要能分辨這兩種情況，不然會把
+    「抓取失敗」誤判成「這週真的沒有任何提及」，把上週好不容易累積的
+    輪替名單洗成空的。
     """
+    sheet_id = sheet_id or os.environ.get("JASON_SHEET_ID", "")
+    if not sheet_id:
+        return None
     try:
-        resp = requests.get(
-            f"https://docs.google.com/spreadsheets/d/{sheet_id}/export",
-            params={"format": "csv"}, timeout=20,
-        )
-        resp.raise_for_status()
+        client = _build_client()
+        if client is None:
+            return None
+        rows = client.open_by_key(sheet_id).sheet1.get_all_records()
     except Exception:
         return None
 
     cutoff = datetime.now(timezone.utc) - timedelta(days=lookback_days)
     messages = []
     try:
-        reader = csv.DictReader(io.StringIO(resp.content.decode("utf-8-sig")))
-        for row in reader:
+        for row in rows:
             if row.get("寄件人") != SENDER_FILTER:
                 continue
-            text = (row.get("訊息內容") or "").strip()
+            text = str(row.get("訊息內容") or "").strip()
             if not text:
                 continue
             try:
-                sent_at = datetime.fromisoformat(row["時間"].replace("Z", "+00:00"))
+                sent_at = datetime.fromisoformat(
+                    str(row.get("時間") or "").replace("Z", "+00:00"))
                 # 比較放在同一個try裡：如果「時間」欄位不巧沒有時區資訊
                 # （.replace("Z", ...)沒生效，例如試算表匯出格式改變、或
                 # 手動編輯過的儲存格），fromisoformat會回傳naive
@@ -158,32 +188,40 @@ def extract_codes(text: str, stock_universe: Dict[str, str],
 def compute_weekly_mentions(exclude_codes: set, token: str = "",
                              lookback_days: int = LOOKBACK_DAYS) -> Optional[dict]:
     """
-    掃過近lookback_days天Jason的訊息，回傳提到哪些（清單外的）股票、
-    在哪些訊息提到過。結構：
+    掃過近lookback_days天Jason的訊息，回傳提到哪些（清單外的）股票。
+    結構：
         {generated_at, lookback_days,
-         mentions: [{code, name, messages: [{time, text}]}]}
+         mentions: [{code, name, last_mentioned, mention_count}]}
+    2026-12-27：刻意不再存訊息原文（原本每則截60字存進mentions[].messages）
+    ——這份json進版控、repo是公開的，別人的聊天內容不該被留在裡面。
+    last_mentioned只到「日期」不到時分秒，mention_count是純計數。
     只要試算表或FinMind任一個資料源「真的抓取失敗」（不是抓到但沒資料），
     就回傳None，呼叫端要據此保留上一份輪替名單、不要拿這次的失敗結果去
     覆寫。
     """
-    messages = fetch_messages(SHEET_ID, lookback_days)
+    messages = fetch_messages(None, lookback_days)
     stock_universe = fetch_stock_universe(token)
     if messages is None or stock_universe is None:
         return None
 
     mentions: Dict[str, dict] = {}
     for msg in messages:
+        mentioned_on = msg["time"][:10]  # ISO字串的YYYY-MM-DD，不留時分秒
         for code in extract_codes(msg["text"], stock_universe):
             if code in exclude_codes:
                 continue
-            entry = mentions.setdefault(code, {"name": stock_universe[code], "messages": []})
-            entry["messages"].append({"time": msg["time"], "text": msg["text"][:60]})
+            entry = mentions.setdefault(
+                code, {"name": stock_universe[code], "last_mentioned": "", "mention_count": 0})
+            entry["mention_count"] += 1
+            entry["last_mentioned"] = max(entry["last_mentioned"], mentioned_on)
 
     return {
         "generated_at": date.today().isoformat(),
         "lookback_days": lookback_days,
         "mentions": [
-            {"code": code, "name": info["name"], "messages": info["messages"]}
+            {"code": code, "name": info["name"],
+             "last_mentioned": info["last_mentioned"],
+             "mention_count": info["mention_count"]}
             for code, info in sorted(mentions.items())
         ],
     }
@@ -215,7 +253,6 @@ def rotating_watchlist() -> list:
 
 
 if __name__ == "__main__":
-    import os
     import sys
 
     from stock_core import STOCK_NAME_MAP
@@ -227,10 +264,14 @@ if __name__ == "__main__":
         token = os.environ.get("FINMIND_TOKEN", "")
         result = compute_weekly_mentions(existing_codes, token)
         if result is None:
-            print("本次抓取失敗（試算表或FinMind連不上），保留上次的輪替名單不覆寫。")
+            print("本次抓取失敗（缺少JASON_SHEET_ID/GOOGLE_SERVICE_ACCOUNT_JSON，"
+                  "或試算表/FinMind連不上），保留上次的輪替名單不覆寫。")
         else:
             save_weekly_mentions(result)
-            print(json.dumps(result, ensure_ascii=False, indent=2))
+            # 只印代號，不印完整json：這支腳本由GitHub Actions執行，run log
+            # 在公開repo上任何人都看得到（原本印整份json，裡面還帶著聊天原文）
+            codes = "、".join(m["code"] for m in result["mentions"])
+            print(f"本週Jason提及（清單外）{len(result['mentions'])}檔{'：' + codes if codes else ''}")
     else:
         print(f"未知指令：{cmd}（可用 rotate）")
         sys.exit(1)
