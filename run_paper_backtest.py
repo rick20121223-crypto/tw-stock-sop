@@ -155,6 +155,10 @@ def _parse_args():
                     help="同日訊號搶部位空位時的排序依據（預設讀 trading_rules.yaml 的 "
                          "priority.sort_key＝成交值）。momentum_20d＝照20日報酬率排，"
                          "對應2026-12-26課程「挑技術面最強勢的領漲股」")
+    p.add_argument("--max-holdings", default=None,
+                    help="持股檔數上限，逗號分隔可跑多組（預設讀 trading_rules.yaml 的 "
+                         "account_defaults.max_holdings_count＝8）。⚠️ 檔數×max_position_pct"
+                         "（0.10）就是理論最大曝險，超過10檔之後綁死的是現金不是檔數")
     p.add_argument("--token", default=None, help="FinMind token（預設讀 FINMIND_TOKEN）")
     return p.parse_args()
 
@@ -523,7 +527,8 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
         initial_capital: float, signal_price: str = "adjusted",
         measure_basis_diff: bool = False, universe: str = "core",
         universe_top_n: int = 100, ctx: dict = None,
-        priority_sort_key: str = None) -> dict:
+        priority_sort_key: str = None,
+        max_holdings_count: int = None) -> dict:
     """跑一組情境。ctx 不給就自己建一份（單組情境時這樣最簡單）；要跑多組
     情境的呼叫端請自己 prepare_context() 一次、每組都傳同一個 ctx 進來，
     否則同一份判讀會被重算 N 遍（見 prepare_context 的 docstring）。"""
@@ -536,8 +541,13 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
     price_lookup = ctx["price_lookup"]
     price_gaps = ctx["price_gaps"]
 
+    # 持股檔數上限：不給就用 ledger_store.Account 的預設（＝trading_rules.yaml
+    # account_defaults 的 8）。⚠️ 跟 max_position_pct=0.10 有交互作用——檔數×10%
+    # 就是理論最大曝險，超過 10 檔之後綁死的會變成現金而不是檔數。
+    account_kwargs = {} if max_holdings_count is None else {
+        "max_holdings_count": max_holdings_count}
     account = Account(account_id=f"bt_{mode}", label=f"回測({mode})",
-                       initial_capital=initial_capital)
+                       initial_capital=initial_capital, **account_kwargs)
     costs = {**COSTS, "slippage": {**COSTS.get("slippage", {}), "pct": slippage_pct}}
 
     def _signals_for(as_of: str) -> list:
@@ -620,6 +630,7 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
         "mode": mode, "stop_scenario": stop_scenario, "slippage_pct": slippage_pct,
         # 排序依據要記進結果，報告才分得出「動能排序那一組」是哪一組
         "priority_sort_key": priority_sort_key or pe._PRIORITY["sort_key"],
+        "max_holdings_count": account.max_holdings_count,
         "initial_capital": initial_capital,
         "dates": dates, "fills": all_fills, "closed": closed, "stats": stats,
         "gate": gate, "equity_curve": equity_curve, "final_equity": final_equity,
@@ -764,6 +775,9 @@ def _print_summary(r: dict) -> None:
     print(f"股票池 {r['universe']}"
           + ("（核心持股，⚠️ 有存活者偏誤）" if r["universe"] == "core"
              else "（回測起日的流動性前N名，上市，整段不換股）"))
+    print(f"持股檔數上限 {r['max_holdings_count']} 檔"
+          f"（× 單檔上限 {TRADING_RULES['account_defaults']['max_position_pct']:.0%}"
+          f" ＝ 理論最大曝險 {r['max_holdings_count'] * TRADING_RULES['account_defaults']['max_position_pct']:.0%}）")
     print(f"同日搶空位的排序依據 {r['priority_sort_key']}"
           + ("（20日均成交值，預設）" if r["priority_sort_key"] == "avg_trade_value_20d"
              else "（20日報酬率，強弱排序）"))
@@ -853,10 +867,42 @@ def _print_summary(r: dict) -> None:
         print(f"⚠️ 載入失敗 {len(r['errors'])} 檔：{r['errors']}")
 
 
+def _holdings_axis(raw) -> list:
+    """--max-holdings 的值（逗號分隔）→ [int]。不給就回設定檔的預設值。
+
+    0 或負數會讓每一天的每一筆買單都被 holdings_count 擋掉，跑出一張全空的表
+    卻「成功」結束——當場炸掉比跑完兩小時才發現好。
+    """
+    if raw is None:
+        return [TRADING_RULES["account_defaults"]["max_holdings_count"]]
+    values = []
+    for part in str(raw).split(","):
+        part = part.strip()
+        if not part:
+            raise ValueError(f"--max-holdings 有空值：{raw!r}")
+        try:
+            n = int(part)
+        except ValueError as exc:
+            raise ValueError(f"--max-holdings 只接受整數，收到 {part!r}") from exc
+        if n < 1:
+            raise ValueError(f"--max-holdings 必須 >= 1，收到 {n}")
+        values.append(n)
+    return values
+
+
+def _output_tag(r: dict) -> str:
+    """輸出檔名的區辨字串。**每一條情境軸都要在裡面**——少一條，那一軸的不同組
+    就會互相蓋掉（2026-12-26 加了 --priority-sort-key 之後，momentum 那趟就把
+    對照組的逐筆 CSV 蓋掉了，見 test_backtest_scenario_axes.py 的模組 docstring）。
+    """
+    return (f"{r['mode']}_{r['universe']}_{r['stop_scenario']}"
+            f"_slip{r['slippage_pct']}_{r['signal_price']}"
+            f"_{r['priority_sort_key']}_hold{r['max_holdings_count']}")
+
+
 def _write_outputs(r: dict) -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    tag = (f"{r['mode']}_{r['universe']}_{r['stop_scenario']}"
-           f"_slip{r['slippage_pct']}_{r['signal_price']}")
+    tag = _output_tag(r)
     if r["fills"]:
         pd.DataFrame([vars(f) for f in r["fills"]]).to_csv(
             OUTPUT_DIR / f"fills_{tag}.csv", index=False, encoding="utf-8")
@@ -886,6 +932,7 @@ if __name__ == "__main__":
     else:
         stop_scenarios = [args.stop_scenario]
     slippages = [float(x) for x in args.slippage.split(",")]
+    holdings_axis = _holdings_axis(args.max_holdings)
 
     # 判讀只算一次，所有情境共用（見 prepare_context 的 docstring）
     ctx = prepare_context(args.mode, token, args.start, args.end,
@@ -895,14 +942,16 @@ if __name__ == "__main__":
 
     for stop in stop_scenarios:
         for slip in slippages:
-            result = run(args.mode, token, args.start, args.end,
-                          stop if stop else None, slip, args.initial_capital,
-                          signal_price=args.signal_price,
-                          measure_basis_diff=args.measure_price_basis_diff,
-                          universe=args.universe,
-                          universe_top_n=args.universe_top_n, ctx=ctx,
-                          priority_sort_key=args.priority_sort_key)
-            result["stop_scenario"] = stop or "default"
-            _print_summary(result)
-            _write_outputs(result)
-            print()
+            for holdings in holdings_axis:
+                result = run(args.mode, token, args.start, args.end,
+                              stop if stop else None, slip, args.initial_capital,
+                              signal_price=args.signal_price,
+                              measure_basis_diff=args.measure_price_basis_diff,
+                              universe=args.universe,
+                              universe_top_n=args.universe_top_n, ctx=ctx,
+                              priority_sort_key=args.priority_sort_key,
+                              max_holdings_count=holdings)
+                result["stop_scenario"] = stop or "default"
+                _print_summary(result)
+                _write_outputs(result)
+                print()
