@@ -116,6 +116,28 @@ _SORT_VALUE_GETTERS = {
 }
 
 
+def momentum_cutoff(signals: List["SignalRow"], min_rank: float) -> float:
+    """當天「前 min_rank 比例」的動能門檻值；低於它的不准買進。
+
+    母體是**當天整個股票池**（傳進 plan_orders 的 signals 含全部標的），不是
+    當天的買進候選——候選只有兩三檔時「前 30%」會變成 0~1 檔，門檻就失去意義。
+
+    用 quantile 不用排名序號：同動能的平手要一起過或一起不過，用序號切會依
+    list 順序決定誰進誰出，那是沒有依據的隨機性。
+    """
+    if not 0 < min_rank <= 1:
+        raise ValueError(
+            f"min_momentum_rank={min_rank!r} 必須在 (0, 1] 之間"
+            "（0 會刷掉全部、>1 沒有意義，兩者都會跑出一張全空的表卻『成功』）")
+    values = sorted(r.momentum_20d for r in signals)
+    if not values:
+        return float("-inf")
+    # 前 min_rank 比例 → 取 (1 - min_rank) 分位數當下限
+    idx = int(len(values) * (1 - min_rank))
+    idx = min(idx, len(values) - 1)
+    return values[idx]
+
+
 @dataclass
 class PlanResult:
     orders: List[Order] = field(default_factory=list)
@@ -163,7 +185,8 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
                  position_stops: Optional[Dict[str, float]] = None,
                  pending_codes: Optional[set] = None,
                  min_stop_distance_pct: Optional[float] = None,
-                 priority: Optional[Dict] = None) -> PlanResult:
+                 priority: Optional[Dict] = None,
+                 min_momentum_rank: Optional[float] = None) -> PlanResult:
     """把某一天的訊號轉成委託單。純函式：不讀寫任何帳本、不打API。
 
     account：需要有 max_loss_pct / max_position_pct / max_holdings_count
@@ -180,6 +203,11 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
     則會在 FIFO 配對時變成超賣。
     lot_mode：不傳就從 paper_trading.yaml 的 lot_handling.mode 讀（設定檔
     是單一來源，呼叫端不要各自寫死）。
+    min_momentum_rank：相對強度門檻。0.3＝只有當天動能排名**前30%**的標的
+    才准買進（母體是整個股票池，不是買進候選）。None＝不篩，零行為變更。
+    來源是2026-12-26課程「挑技術面最強勢的領漲股」；這是**門檻**不是排序，
+    跟 priority.sort_key="momentum_20d" 是兩回事（那個只決定誰先拿到空位，
+    弱勢股照買）。只擋買進不擋賣出——跟流動性門檻同一個設計。
     priority：{"sort_key": ..., "descending": ...}，同日訊號搶空位時的排序
     依據。不傳就從 trading_rules.yaml 的 priority 讀（設定檔是單一來源，
     跟 lot_mode / min_stop_distance_pct 同一個做法）。回測要跑排序對照時
@@ -231,6 +259,8 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
     # --- 買進／加碼
     # 流動性門檻只擋買進，不擋賣出：已經持有的部位變得沒量時，還是得讓它
     # 出場（出不掉是 fill_rules 那層的事，不是這裡把它變成不准賣）。
+    momentum_floor = (None if min_momentum_rank is None
+                      else momentum_cutoff(signals, min_momentum_rank))
     buy_rows = []
     for row in signals:
         if row.signal not in BUY_SIGNALS:
@@ -240,6 +270,15 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
                 "code": row.code, "signal": row.signal,
                 "binding_constraint": "pending_order",
                 "reasons": ["這檔還有在途委託（下了還沒成交），成交前不再下單"],
+                "priority_rank": None,
+            })
+            continue
+        if momentum_floor is not None and row.momentum_20d < momentum_floor:
+            result.skipped.append({
+                "code": row.code, "signal": row.signal,
+                "binding_constraint": "momentum_rank",
+                "reasons": [f"20日動能 {row.momentum_20d:.2%} 低於當天前"
+                            f"{min_momentum_rank:.0%} 的門檻 {momentum_floor:.2%}"],
                 "priority_rank": None,
             })
             continue

@@ -159,6 +159,11 @@ def _parse_args():
                     help="持股檔數上限，逗號分隔可跑多組（預設讀 trading_rules.yaml 的 "
                          "account_defaults.max_holdings_count＝8）。⚠️ 檔數×max_position_pct"
                          "（0.10）就是理論最大曝險，超過10檔之後綁死的是現金不是檔數")
+    p.add_argument("--min-momentum-rank", type=float, default=None,
+                    help="相對強度門檻：只買當天20日動能排名前這個比例的標的"
+                         "（0.3＝前30%%，母體是整個股票池）。預設不篩。"
+                         "對應2026-12-26課程「挑技術面最強勢的領漲股」——"
+                         "⚠️這是門檻不是排序，跟 --priority-sort-key 是兩回事")
     p.add_argument("--token", default=None, help="FinMind token（預設讀 FINMIND_TOKEN）")
     return p.parse_args()
 
@@ -309,7 +314,7 @@ def _adj_factor(df_day_slice) -> float:
 
 def _replay(dates, signals_for, price_lookup, account, initial_capital: float,
              costs: dict, universe_version: str = "",
-             priority: dict = None) -> dict:
+             priority: dict = None, min_momentum_rank: float = None) -> dict:
     """逐日回放：①算當下淨值 ②取這天的訊號 ③下單 ④**只用「到今天為止」的
     交易日**去試成交 ⑤成交當天入帳 ⑥記下當天收盤後的淨值快照。
 
@@ -358,7 +363,8 @@ def _replay(dates, signals_for, price_lookup, account, initial_capital: float,
                                universe_version=universe_version,
                                position_stops=_position_stops(all_fills, positions),
                                pending_codes={o.code for o in pending},
-                               priority=priority)
+                               priority=priority,
+                               min_momentum_rank=min_momentum_rank)
         for sk in plan.skipped:
             key = sk["binding_constraint"]
             skipped_counts[key] = skipped_counts.get(key, 0) + 1
@@ -528,7 +534,8 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
         measure_basis_diff: bool = False, universe: str = "core",
         universe_top_n: int = 100, ctx: dict = None,
         priority_sort_key: str = None,
-        max_holdings_count: int = None) -> dict:
+        max_holdings_count: int = None,
+        min_momentum_rank: float = None) -> dict:
     """跑一組情境。ctx 不給就自己建一份（單組情境時這樣最簡單）；要跑多組
     情境的呼叫端請自己 prepare_context() 一次、每組都傳同一個 ctx 進來，
     否則同一份判讀會被重算 N 遍（見 prepare_context 的 docstring）。"""
@@ -564,7 +571,7 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
         "sort_key": priority_sort_key, "descending": pe._PRIORITY["descending"]}
     replayed = _replay(dates, _signals_for, price_lookup, account, initial_capital, costs,
                         universe_version=_universe_version(mode, universe),
-                        priority=priority)
+                        priority=priority, min_momentum_rank=min_momentum_rank)
     all_fills = replayed["fills"]
     exit_reasons = replayed["exit_reasons"]
     skipped_counts = replayed["skipped"]
@@ -631,6 +638,7 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
         # 排序依據要記進結果，報告才分得出「動能排序那一組」是哪一組
         "priority_sort_key": priority_sort_key or pe._PRIORITY["sort_key"],
         "max_holdings_count": account.max_holdings_count,
+        "min_momentum_rank": min_momentum_rank,
         "initial_capital": initial_capital,
         "dates": dates, "fills": all_fills, "closed": closed, "stats": stats,
         "gate": gate, "equity_curve": equity_curve, "final_equity": final_equity,
@@ -778,6 +786,9 @@ def _print_summary(r: dict) -> None:
     print(f"持股檔數上限 {r['max_holdings_count']} 檔"
           f"（× 單檔上限 {TRADING_RULES['account_defaults']['max_position_pct']:.0%}"
           f" ＝ 理論最大曝險 {r['max_holdings_count'] * TRADING_RULES['account_defaults']['max_position_pct']:.0%}）")
+    if r.get("min_momentum_rank") is not None:
+        print(f"相對強度門檻 只買當天動能前 {r['min_momentum_rank']:.0%}"
+              "（母體＝整個股票池；2026-12-26課程「挑技術面最強勢的領漲股」）")
     print(f"同日搶空位的排序依據 {r['priority_sort_key']}"
           + ("（20日均成交值，預設）" if r["priority_sort_key"] == "avg_trade_value_20d"
              else "（20日報酬率，強弱排序）"))
@@ -897,7 +908,9 @@ def _output_tag(r: dict) -> str:
     """
     return (f"{r['mode']}_{r['universe']}_{r['stop_scenario']}"
             f"_slip{r['slippage_pct']}_{r['signal_price']}"
-            f"_{r['priority_sort_key']}_hold{r['max_holdings_count']}")
+            f"_{r['priority_sort_key']}_hold{r['max_holdings_count']}"
+            + ("" if r.get("min_momentum_rank") is None
+               else f"_mom{r['min_momentum_rank']}"))
 
 
 def _write_outputs(r: dict) -> None:
@@ -950,7 +963,8 @@ if __name__ == "__main__":
                               universe=args.universe,
                               universe_top_n=args.universe_top_n, ctx=ctx,
                               priority_sort_key=args.priority_sort_key,
-                              max_holdings_count=holdings)
+                              max_holdings_count=holdings,
+                              min_momentum_rank=args.min_momentum_rank)
                 result["stop_scenario"] = stop or "default"
                 _print_summary(result)
                 _write_outputs(result)
