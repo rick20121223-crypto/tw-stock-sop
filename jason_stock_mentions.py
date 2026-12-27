@@ -76,6 +76,7 @@ def _build_client():
     理由：只用其他功能的環境沒裝這兩個套件時，這個模組本身仍可被import。"""
     raw_json = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "")
     if not raw_json:
+        print("⚠️ 未設定 GOOGLE_SERVICE_ACCOUNT_JSON")
         return None
     import gspread
     from google.oauth2.service_account import Credentials
@@ -98,13 +99,20 @@ def fetch_messages(sheet_id: Optional[str] = None,
     """
     sheet_id = sheet_id or os.environ.get("JASON_SHEET_ID", "")
     if not sheet_id:
+        print("⚠️ 未設定 JASON_SHEET_ID")
         return None
     try:
         client = _build_client()
         if client is None:
             return None
         rows = client.open_by_key(sheet_id).sheet1.get_all_records()
-    except Exception:
+    except Exception as exc:  # noqa: BLE001
+        # 2026-12-27：原本這裡靜靜吞掉例外，CI上只看得到最外層那句籠統的
+        # 「抓取失敗」，分不出是金鑰JSON壞掉、API沒啟用、服務帳戶沒被分享、
+        # 還是工作表名稱對不上，等於每次失敗都要重猜一輪。例外類別+訊息
+        # 直接印出來；GitHub Actions 會自動把 secret 的值遮成 ***，所以
+        # 試算表ID/金鑰不會因為這行而外洩。
+        print(f"⚠️ 讀取試算表失敗：{type(exc).__name__}: {exc}")
         return None
 
     cutoff = datetime.now(timezone.utc) - timedelta(days=lookback_days)
@@ -144,7 +152,8 @@ def fetch_stock_universe(token: str = "") -> Optional[Dict[str, str]]:
     跟其他模組共用同一套FinMind呼叫/錯誤處理邏輯。"""
     try:
         df = fetch_finmind("TaiwanStockInfo", "", "", "", token)
-    except Exception:
+    except Exception as exc:  # noqa: BLE001
+        print(f"⚠️ FinMind TaiwanStockInfo 抓取失敗：{type(exc).__name__}: {exc}")
         return None
     if df.empty:
         return {}

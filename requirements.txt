@@ -10,4 +10,4 @@ fugle-marketdata==2.8.0
 PyYAML==6.0.3
 youtube-transcript-api==1.2.6
 gspread==6.2.1
-google-auth==2.63.7
+google-auth==2.50.0
