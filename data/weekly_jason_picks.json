@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-21",
+  "generated_at": "2026-12-27",
   "lookback_days": 14,
   "mentions": [
     {
@@ -21,16 +21,22 @@
       "mention_count": 2
     },
     {
-      "code": "6414",
-      "name": "樺漢",
-      "last_mentioned": "2026-12-18",
-      "mention_count": 3
+      "code": "5285",
+      "name": "界霖",
+      "last_mentioned": "2026-12-24",
+      "mention_count": 2
     },
     {
-      "code": "6426",
-      "name": "統新",
-      "last_mentioned": "2026-12-10",
-      "mention_count": 1
+      "code": "6414",
+      "name": "樺漢",
+      "last_mentioned": "2026-12-21",
+      "mention_count": 4
+    },
+    {
+      "code": "6535",
+      "name": "順藥",
+      "last_mentioned": "2026-12-24",
+      "mention_count": 3
     },
     {
       "code": "7717",
@@ -41,14 +47,8 @@
     {
       "code": "7827",
       "name": "漢康-KY創",
-      "last_mentioned": "2026-12-14",
-      "mention_count": 1
-    },
-    {
-      "code": "8996",
-      "name": "高力",
-      "last_mentioned": "2026-12-07",
-      "mention_count": 1
+      "last_mentioned": "2026-12-24",
+      "mention_count": 2
     }
   ]
 }
