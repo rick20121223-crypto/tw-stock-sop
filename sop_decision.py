@@ -2183,6 +2183,67 @@ def _legs_untested_check(window: pd.DataFrame, reference: pd.Series,
 # 反彈拉開至少5%），若第二段的低點沒有明顯跌破第一段低點，視為第二隻腳
 # 未破。僅日線適用（半年線＝120個交易日）。
 # ------------------------------------------------------------------
+def _detect_platform_washout_recovery(df: pd.DataFrame, latest: pd.Series,
+                                       support_levels, lookback: int) -> bool:
+    """近 lookback 根內曾**收盤**跌破某個左側平台支撐、現在又站回它之上。
+
+    這是 _detect_washout_recovery()（日線 MA35 版夾起單）的平台版，適用任何
+    週期——2026-12-27 補。原本只有均線版，所以 2026-12-26 課程嘉澤（3533）
+    那個「60分 1,495~1,570 平台假跌破後站回」的型態完全偵測不到。
+
+    用收盤不用盤中最低：老師講的是「殺破之後當天又拉回開盤價之上**收上去**」，
+    盤中插針不算跌破（那樣幾乎每根 K 棒都會觸發）。
+    """
+    if not support_levels or len(df) < lookback + 1:
+        return False
+    levels = [lvl for lvl, _src in support_levels if pd.notna(lvl)]
+    if not levels:
+        return False
+    prior = df.iloc[-(lookback + 1):-1]["close"]
+    close = latest["close"]
+    for lvl in levels:
+        if (prior < lvl).any() and close >= lvl:
+            return True
+    return False
+
+
+def _mtm_above_signal_line(latest: pd.Series) -> bool:
+    """MTM 黃線（快線）在藍線（慢線）之上。
+
+    老師的判法是「黃線向上黃金交叉藍線」，而「只是勾頭、藍線還壓在黃線上面」
+    他稱為死穴（準備再殺）。所以這裡看的是**狀態**不是交叉那一根——試單本身
+    已經由「平台假跌破站回」這個事件在把關，動能這層只需要確認不是死穴。
+    """
+    mtm, mtm_ma = latest.get("MTM"), latest.get("MTM_MA")
+    if pd.isna(mtm) or pd.isna(mtm_ma):
+        return False
+    return bool(mtm > mtm_ma)
+
+
+def _trial_entry_override(tf: str, key_ma_down_veto: bool, other_hard_sell: bool,
+                           has_left_side_support: bool, held_above_open: bool,
+                           indicator_turn: bool, extreme_deviation: bool) -> bool:
+    """生死線下彎且股價在其下時，可不可以改判「試單買進」。
+
+    來源：2026-12-26 聯合課程嘉澤（3533）案例——60分 W 底 + 1,495~1,570 平台
+    假跌破站回，老師說空手的話先用 2~3 成資金試單可以。使用者 2026-12-06 就已經
+    授權這個例外（entry_rules.trial.allow_below_key_ma），但偵測邏輯一直沒寫
+    （trial.implemented 原本是 false），所以那個位置只會輸出賣出減碼。
+
+    ⚠️ 只解開 hard_sell 的**生死線那一半**：other_hard_sell（四關價破底／
+    MACD死叉確認／頂背離+OBV／KD365 Double Check）仍然否決。
+    ⚠️ 乖離鐵律不開例外——2026-12-09 已確認「離均線很遠不等於可以摸底」。
+    """
+    cfg = RULES["entry_rules"]["trial"]
+    if not (cfg.get("enabled", False) and cfg.get("implemented", False)
+            and cfg.get("allow_below_key_ma", False)):
+        return False
+    if not key_ma_down_veto or other_hard_sell:
+        return False
+    return bool(has_left_side_support and held_above_open
+                and indicator_turn and not extreme_deviation)
+
+
 def _detect_ma120_second_leg(df: pd.DataFrame, tf: str) -> bool:
     cfg = RULES["indicators"]["ma120_second_leg"]
     if tf not in cfg.get("applicable_timeframes", ["日"]):
@@ -2638,12 +2699,32 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str,
             "下彎，課程定義的「必須離場」等級"
         )
 
-    hard_sell = (
-        (key_ma_down_veto and sell_cfg.get("key_ma_down_veto", True))
-        or (four_key_broken and sell_cfg.get("four_key_broken", True))
+    other_hard_sell = (
+        (four_key_broken and sell_cfg.get("four_key_broken", True))
         or (dead_cross_confirmed and sell_cfg.get("dead_cross_confirmed", True))
         or (volume_bear_confirm_for_hard_sell and sell_cfg.get("volume_bear_confirm", True))
         or (kd365_double_check_confirmed and kd365_veto_enabled)
+    )
+    # ---- 試單例外（2026-12-27）：生死線下彎且股價在其下，但左側結構已經打底
+    # 回穩時，改判「試單買進」而不是賣出減碼。只解開生死線那一半，上面那四個
+    # 否決仍然有效。見 _trial_entry_override() 與 sop_rules.yaml entry_rules.trial。
+    trial_support = (
+        _detect_platform_washout_recovery(
+            df, latest, platform_support_levels,
+            RULES["indicators"].get("platform_washout_recovery", {}).get("lookback_bars", 5))
+        or ma120_second_leg
+        or platform_second_leg_level is not None
+    )
+    trial_held_open = bool(pd.notna(latest.get("今開")) and latest["close"] >= latest["今開"])
+    trial_indicator_turn = bool(
+        _mtm_above_signal_line(latest) or kd365_bullish or macd_bias > 0)
+    trial_entry = _trial_entry_override(
+        tf, key_ma_down_veto, other_hard_sell, trial_support,
+        trial_held_open, trial_indicator_turn, extreme_deviation)
+
+    hard_sell = (
+        (key_ma_down_veto and sell_cfg.get("key_ma_down_veto", True) and not trial_entry)
+        or other_hard_sell
     )
     # 待驗證（2026-10-08）：test_leading_indicator_protective_value.py用13檔
     # 60分K(約120天)比較四類降級訊號觸發後的保護力，結果跟SOP位階預設的
@@ -2797,6 +2878,29 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str,
             and conclusion in ("買進", "加碼"):
         conclusion = "觀望"
 
+    # ---- 試單例外的最終改判（2026-12-27）----
+    # 位置刻意放在所有降級閘門**之後**：試單的前提就是「均線還在下壓、同步條件
+    # 本來就不會齊」，放在閘門前面會被 _apply_buy_add_sync_gate 立刻打回觀望，
+    # 等於這條規則白寫。乖離鐵律不在此列——它已經是 _trial_entry_override() 的
+    # 條件之一，不是靠順序繞過。
+    # ⚠️ 這條會覆蓋 score 門檻判出來的「賣出減碼」。那正是嘉澤案例要的：
+    # 60分 W底 + 平台假跌破站回時，score 仍然是負的（均線全在上方扣分），
+    # 但老師說那裡可以試單。
+    if trial_entry:
+        conclusion = "買進"
+        trial_pct = RULES["entry_rules"]["sizing"]["trial_pct"]["value"]
+        caveats.append(
+            f"🔰 試單買進：生死線 {KEY_MA[tf]} 仍下彎且股價在其下，但左側結構已打底"
+            f"（平台假跌破站回／兩次腳未破）、收盤站穩今開、動能指標轉強——依但丁老師"
+            f"2026-12-26 嘉澤(3533)案例，空手時可先以小量試單（設定值 {trial_pct:.0%}）。"
+            "⚠️ 這是左側位置的試單，不是波段買進，不可重押"
+        )
+        caveats.append(
+            "🔰 試單的出場條件（課程原話，進場同時就要訂好）：①本週期平台過不去 "
+            "②當日開盤價沒站穩 ③日線跌破20MA且大盤整體偏弱——任一成立就先出場，"
+            "等更好的價位或轉折再接回"
+        )
+
     # ---- 特殊情境：大跌測到半年線(MA120)第二隻腳未破，只在非賣出/加碼時提示 ----
     if ma120_second_leg and RULES["special_notes"].get("ma120_second_leg_hint", True) \
             and conclusion not in ("賣出減碼", "加碼"):
@@ -2834,6 +2938,11 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str,
     kd365_macd_double_bear = kd365_cross_down and macd_bearish_divergence
     if tf == "週":
         suggested_exposure = None
+    elif trial_entry:
+        # 試單是左側位置的小量進場，不是滿倉買進——用設定的試單比例換算成
+        # 曝險建議，不要讓它跟「買進=100」共用一個數字。
+        suggested_exposure = int(round(
+            RULES["entry_rules"]["sizing"]["trial_pct"]["value"] * 100))
     elif hard_sell:
         suggested_exposure = 0
     elif volume_bear_confirm_partial or kd365_macd_double_bear:

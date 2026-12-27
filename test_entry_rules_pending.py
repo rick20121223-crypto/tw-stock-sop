@@ -24,19 +24,21 @@ def _fill(cfg: dict) -> dict:
 
 
 class TestPendingGate:
-    def test_目前兩條規則都還不會產生訊號(self):
-        """2026-12-13起兩條規則「不會產生訊號」的理由不同，分開斷言：
-        trial 的參數已經全部問到答案（entry_rule_ready=True），但偵測邏輯
-        還沒實作（implemented: false）；add_position 則還卡在缺參數。
-        共通點是兩條都還不會產生訊號——這才是這條測試要鎖的東西。"""
+    def test_只剩加碼還不會產生訊號(self):
+        """2026-12-27：trial 參數齊、邏輯也實作了，所以它不再出現在「不會
+        產生訊號」的清單裡；add_position 兩邊都還沒好，仍然要列。
+
+        原本這條鎖的是「兩條都還不會產生訊號」，那個前提已經不成立——
+        改的是測試不是程式。"""
         entry_cfg = sd.RULES["entry_rules"]
         assert sd.entry_rule_ready("trial") is True, "參數已齊"
-        assert entry_cfg["trial"]["implemented"] is False, "但偵測邏輯沒寫"
+        assert entry_cfg["trial"]["implemented"] is True, "偵測邏輯已實作"
         assert sd.entry_rule_ready("add_position") is False, "還缺參數"
         assert entry_cfg["add_position"]["implemented"] is False
-        # 兩條都必須還出現在「不會產生訊號」的提示清單裡
+
         messages = sd.entry_rules_pending_messages()
-        assert any(m.startswith("試單｜") for m in messages)
+        assert not any(m.startswith("試單｜") for m in messages), \
+            f"試單已上線，不該還掛在待辦清單：{messages}"
         assert any(m.startswith("加碼｜") for m in messages)
 
     def test_缺的參數清單有列出來且不含已決定的值(self):
@@ -92,11 +94,13 @@ class TestPendingGate:
 
     def test_顯示訊息含規則名稱與缺的參數(self):
         messages = sd.entry_rules_pending_messages()
-        assert len(messages) == 2
-        # 2026-12-13起訊息有兩種理由，依該規則當下的狀態決定要出現哪一種：
+        # 2026-12-27：trial 上線後清單只剩加碼一條。不寫死數量——寫死的話
+        # 「又有一條規則上線」就會再紅一次（這條已經為此改過兩次）。
+        assert messages, "加碼還沒好，清單不該是空的"
+        # 訊息有兩種理由，依該規則當下的狀態決定要出現哪一種：
         #   還缺參數   → 「規則待確認：缺 ○○ 參數」，且必須提到真正還缺的某個
         #   參數齊了   → 「參數已向老師確認齊全，但規則的偵測邏輯尚未實作」
-        for rule, prefix in (("trial", "試單｜"), ("add_position", "加碼｜")):
+        for rule, prefix in (("add_position", "加碼｜"),):
             missing = sd.collect_pending_entry_params(rule)
             msg = next(m for m in messages if m.startswith(prefix))
             if missing:
@@ -168,22 +172,25 @@ class TestYamlStillPending:
 # 所以加一個獨立的 implemented 旗標，把「老師沒答」跟「程式沒做」分開講。
 # ==================================================================
 class TestImplementedFlag:
-    def test_兩條規則都標記為尚未實作(self):
-        cfg = sd.RULES["entry_rules"]
-        for rule in ("trial", "add_position"):
-            assert cfg[rule]["implemented"] is False, \
-                f"{rule} 的偵測邏輯還沒寫，不可以標成已實作"
+    def test_試單已實作加碼仍未實作(self):
+        """2026-12-27：trial 的偵測邏輯實作完成（_trial_entry_override），
+        旗標跟著翻成 true；add_position 還沒寫，維持 false。
 
-    def test_參數齊了但沒實作仍然要示警(self):
-        """trial 現在參數已齊（swing_account 已結案），但規則沒實作，
-        所以還是必須出現在提示清單裡——只是理由不同。"""
+        原本這裡斷言「兩條都是 False」，那個前提已經不成立——改的是測試不是
+        程式。這個旗標的用途是區分「老師沒答」與「程式沒做」，實作完就該翻，
+        否則 Dashboard 會一直說試單沒上線。"""
+        cfg = sd.RULES["entry_rules"]
+        assert cfg["trial"]["implemented"] is True
+        assert cfg["add_position"]["implemented"] is False, \
+            "加碼的偵測邏輯還沒寫，不可以標成已實作"
+
+    def test_試單實作後不再出現在待辦清單(self):
+        """參數齊了、邏輯也寫了，就不該再出現在「還沒上線」的提示裡。"""
         assert sd.collect_pending_entry_params("trial") == [], \
             "前置：trial 的參數應該已經全部填齊"
-        messages = sd.entry_rules_pending_messages()
-        trial_msgs = [m for m in messages if m.startswith("試單")]
-        assert trial_msgs, "參數齊了但規則沒實作，不可以就這樣安靜消失"
-        assert "尚未實作" in trial_msgs[0], \
-            f"理由要講清楚是「沒實作」不是「缺參數」，實際：{trial_msgs[0]}"
+        trial_msgs = [m for m in sd.entry_rules_pending_messages()
+                      if m.startswith("試單")]
+        assert trial_msgs == [], f"試單已實作，不該再示警：{trial_msgs}"
 
     def test_缺參數的規則理由仍然是缺參數(self):
         add_msgs = [m for m in sd.entry_rules_pending_messages()

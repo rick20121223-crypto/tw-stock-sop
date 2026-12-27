@@ -1255,7 +1255,15 @@ entry_rules:
     # 試單規則的偵測邏輯**從來沒有實作過**（全repo沒有任何地方產生試單訊號）。
     # 少了這個旗標，Dashboard 那行警告會直接消失、使用者會合理推論「試單上線
     # 了」。所以把「老師沒答」跟「程式沒做」分開講。實作完成時才改成 true。
-    implemented: false
+    # 2026-12-27 實作完成 → true。觸發的是「生死線下彎且股價在其下時，改判
+    # 試單買進」這條例外（sop_decision._trial_entry_override）。來源是
+    # 2026-12-26 課程嘉澤（3533）案例：60分 W底 + 1,495~1,570 平台假跌破站回，
+    # 老師說空手的話先用 2~3 成資金試單可以。使用者 2026-12-27 回報「不管均線
+    # 怎麼下壓都擋掉所有買訊」，查證後確認 allow_below_key_ma 從 2026-12-06
+    # 授權至今沒有任何程式讀它。
+    # ⚠️ 這條**還沒有回測**（test_trial_entry_below_key_ma_backtest.py 待跑）。
+    #    要退回舊行為把 allow_below_key_ma 設回 false 即可，不用改程式。
+    implemented: true
 
     crash_definition:
       value: "structural_only"
