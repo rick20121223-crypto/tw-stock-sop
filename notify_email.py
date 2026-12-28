@@ -348,6 +348,7 @@ def _trial_exit_html() -> str:
 
 
 RULE_CHANGE_NOTE = "⚙️ 規則更新造成，非行情變化"
+TRIAL_UPGRADE_NOTE = "🔰 試單轉為波段買進"
 
 
 def build_first_run_email(today: str, new_state: dict, basis: str) -> tuple:
@@ -422,6 +423,8 @@ def _changes_to_plain(changes: list) -> list:
             f"{_bucket_label(c['prev'], c.get('prev_trial'))} → {_bucket_label(c['new'], c.get('trial'))}"
             f"{suffix}{breakout_suffix}"
         )
+        if c["prev"] == c["new"]:
+            lines.append(f"　　{TRIAL_UPGRADE_NOTE}")
         if c.get("rule_change"):
             lines.append(f"　　{RULE_CHANGE_NOTE}")
         if c.get("trial"):
@@ -447,6 +450,8 @@ def _changes_to_html(changes: list) -> str:
             if c.get("rule_change") else ""
         )
         trial_html = _trial_exit_html() if c.get("trial") else ""
+        if c["prev"] == c["new"]:
+            trial_html = f'<div style="color:#b26a00; font-size:12px; margin-top:4px;">{TRIAL_UPGRADE_NOTE}</div>'
         detail = (
             f'<span style="color:#999;">{_bucket_label(c["prev"], c.get("prev_trial"))}</span>'
             f' <span style="color:#bbb;">→</span> '
@@ -957,7 +962,10 @@ def main() -> None:
                                        "data_date": str(long_date)[:10] if long_date else ""})
 
             if prev:
-                if prev.get("長期") and prev["長期"] != long_bucket:
+                # 試單轉成波段買進：分類都是「買進」，但可投入的部位不同，也要通知
+                trial_upgrade = (prev.get("試單") and prev["長期"] == long_bucket == "買進"
+                                 and not long_trial)
+                if prev.get("長期") and (prev["長期"] != long_bucket or trial_upgrade):
                     # 同一根日K、同一個收盤價，分類卻變了 → 不是行情造成的
                     rule_change = (long_close is not None and last_logged.get((code, market))
                                    == (str(long_date), str(long_close)))
@@ -1003,7 +1011,8 @@ def main() -> None:
     basis = _data_basis(log_rows)
     save_state(new_state)
     append_signal_log(today, log_rows)
-    append_signal_changes(long_changes, "長期")
+    # 試單轉波段買進只寄信、不寫檔：這份紀錄只記四類分類的改變
+    append_signal_changes([c for c in long_changes if c["prev"] != c["new"]], "長期")
     # 規則衝突紀錄：寫檔失敗純屬附帶副產品，不影響本次通知主流程
     try:
         written = src_conflicts.append_conflicts(conflict_rows)

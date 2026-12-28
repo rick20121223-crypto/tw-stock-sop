@@ -110,7 +110,7 @@ def _run_main(monkeypatch, tmp_path, new, trial=False, prev="觀望", prev_trial
 
     notify_email.main()
 
-    assert len(sent) == 1
+    assert len(sent) == 1, "沒有寄信"
     return sent[0], state_file, log_file, changes_file
 
 
@@ -198,3 +198,28 @@ def test_market_change_is_not_marked(monkeypatch, tmp_path, over):
 
     for body in bodies:
         assert RULE_NOTE not in body
+
+
+# ------------------------------------------------------------------
+# 試單 → 波段買進：分類都是「買進」，但意義不同，要寄信
+# ------------------------------------------------------------------
+def test_trial_upgraded_to_normal_buy_sends_mail(monkeypatch, tmp_path):
+    bodies, state_file, _, changes_file = _run_main(
+        monkeypatch, tmp_path, "買進", prev="買進", prev_trial=True, close=105.0)
+
+    plain, html = bodies
+    assert "買進（試單 5%） → 買進" in plain
+    assert "買進（試單 5%）" in html
+    for body in bodies:
+        assert "試單轉為波段買進" in body
+        assert "平台過不去" not in body
+    assert json.loads(state_file.read_text(encoding="utf-8"))["2330_TW"]["試單"] is False
+    # 分類沒變，事件紀錄不可以多出一筆「買進→買進」
+    assert not changes_file.exists()
+
+
+@pytest.mark.parametrize("prev_trial, trial", [(True, True), (False, False)])
+def test_unchanged_buy_sends_nothing(monkeypatch, tmp_path, prev_trial, trial):
+    with pytest.raises(AssertionError, match="沒有寄信"):
+        _run_main(monkeypatch, tmp_path, "買進", prev="買進",
+                  prev_trial=prev_trial, trial=trial)
