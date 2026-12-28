@@ -80,8 +80,8 @@ def _run_main(monkeypatch, tmp_path, new, trial=False, prev="觀望", prev_trial
     changes_file = tmp_path / "signal_changes.csv"
     if not first_run:
         entry = {"名稱": "台積電", "代碼": "2330", "長期": prev, "來源": "固定", "大戶": None}
-        if prev_trial:
-            entry["試單"] = True
+        if prev_trial is not None:   # None＝加這個欄位之前存的舊狀態
+            entry["試單"] = prev_trial
         state_file.write_text(json.dumps({"2330_TW": entry}, ensure_ascii=False), encoding="utf-8")
         if log_exists:
             log_file.write_text(
@@ -223,3 +223,26 @@ def test_unchanged_buy_sends_nothing(monkeypatch, tmp_path, prev_trial, trial):
     with pytest.raises(AssertionError, match="沒有寄信"):
         _run_main(monkeypatch, tmp_path, "買進", prev="買進",
                   prev_trial=prev_trial, trial=trial)
+
+
+def test_normal_buy_weakened_to_trial_sends_mail(monkeypatch, tmp_path):
+    """股價跌到下彎的生死線之下才會變試單，對波段部位是轉弱，不能寫成轉強。"""
+    monkeypatch.setitem(sd.RULES, "industry_groups", {"測試族群": ["2330", "2303"]})
+
+    bodies, _, _, changes_file = _run_main(
+        monkeypatch, tmp_path, "買進", prev="買進", trial=True, close=95.0,
+        watchlist=(("台積電", "2330", "TW", "固定"), ("聯電", "2303", "TW", "固定")))
+
+    assert "買進 → 買進（試單 5%）" in bodies[0]
+    for body in bodies:
+        assert "波段買進轉弱為試單" in body
+        assert "1檔轉弱（台積電）" in body
+        assert "轉強" not in body
+        assert "平台過不去" in body
+        assert "同族群" not in body   # 轉弱不是買進觸發，不提示族群聯動
+    assert not changes_file.exists()
+
+
+def test_old_state_without_trial_field_is_not_a_change(monkeypatch, tmp_path):
+    with pytest.raises(AssertionError, match="沒有寄信"):
+        _run_main(monkeypatch, tmp_path, "買進", prev="買進", prev_trial=None, trial=True)

@@ -349,6 +349,14 @@ def _trial_exit_html() -> str:
 
 RULE_CHANGE_NOTE = "⚙️ 規則更新造成，非行情變化"
 TRIAL_UPGRADE_NOTE = "🔰 試單轉為波段買進"
+TRIAL_DOWNGRADE_NOTE = "⚠️ 波段買進轉弱為試單：股價已在下彎的生死線之下"
+
+
+def _trial_switch_note(c: dict) -> str:
+    """分類前後都是「買進」、只有試單與否改變時的說明；其他異動回傳空字串。"""
+    if c["prev"] != c["new"]:
+        return ""
+    return TRIAL_DOWNGRADE_NOTE if c.get("trial") else TRIAL_UPGRADE_NOTE
 
 
 def build_first_run_email(today: str, new_state: dict, basis: str) -> tuple:
@@ -423,8 +431,8 @@ def _changes_to_plain(changes: list) -> list:
             f"{_bucket_label(c['prev'], c.get('prev_trial'))} → {_bucket_label(c['new'], c.get('trial'))}"
             f"{suffix}{breakout_suffix}"
         )
-        if c["prev"] == c["new"]:
-            lines.append(f"　　{TRIAL_UPGRADE_NOTE}")
+        if _trial_switch_note(c):
+            lines.append(f"　　{_trial_switch_note(c)}")
         if c.get("rule_change"):
             lines.append(f"　　{RULE_CHANGE_NOTE}")
         if c.get("trial"):
@@ -450,8 +458,9 @@ def _changes_to_html(changes: list) -> str:
             if c.get("rule_change") else ""
         )
         trial_html = _trial_exit_html() if c.get("trial") else ""
-        if c["prev"] == c["new"]:
-            trial_html = f'<div style="color:#b26a00; font-size:12px; margin-top:4px;">{TRIAL_UPGRADE_NOTE}</div>'
+        if _trial_switch_note(c):
+            trial_html = (f'<div style="color:#b26a00; font-size:12px; margin-top:4px;">'
+                          f'{_trial_switch_note(c)}</div>{trial_html}')
         detail = (
             f'<span style="color:#999;">{_bucket_label(c["prev"], c.get("prev_trial"))}</span>'
             f' <span style="color:#bbb;">→</span> '
@@ -551,7 +560,7 @@ def _industry_group_alerts(long_changes: list, watchlist: list) -> list:
 
     alerts = []
     for c in long_changes:
-        if c["new"] not in ("買進", "加碼"):
+        if c["new"] not in ("買進", "加碼") or _trial_switch_note(c) == TRIAL_DOWNGRADE_NOTE:
             continue
         group = code_to_group.get(c["code"])
         if not group:
@@ -681,8 +690,10 @@ def _build_narrative_summary(long_changes: list,
     (賣出減碼)」，轉成「觀望」的不特別強調方向，維持簡單。
     """
     def _tally(changes):
-        up = [c["name"] for c in changes if BUCKET_ORDER.get(c["new"], 9) <= 1]
-        down = [c["name"] for c in changes if c["new"] == "賣出減碼"]
+        weakened = [c for c in changes if _trial_switch_note(c) == TRIAL_DOWNGRADE_NOTE]
+        up = [c["name"] for c in changes
+              if BUCKET_ORDER.get(c["new"], 9) <= 1 and c not in weakened]
+        down = [c["name"] for c in changes if c["new"] == "賣出減碼" or c in weakened]
         return up, down
 
     parts = []
@@ -962,10 +973,12 @@ def main() -> None:
                                        "data_date": str(long_date)[:10] if long_date else ""})
 
             if prev:
-                # 試單轉成波段買進：分類都是「買進」，但可投入的部位不同，也要通知
-                trial_upgrade = (prev.get("試單") and prev["長期"] == long_bucket == "買進"
-                                 and not long_trial)
-                if prev.get("長期") and (prev["長期"] != long_bucket or trial_upgrade):
+                # 試單與波段買進互轉：分類都是「買進」，但可投入的部位不同，也要通知。
+                # 舊狀態沒有「試單」欄位時不知道上次是哪一種，不算異動。
+                trial_switch = (prev.get("長期") == long_bucket == "買進"
+                                and prev.get("試單") is not None
+                                and prev["試單"] != long_trial)
+                if prev.get("長期") and (prev["長期"] != long_bucket or trial_switch):
                     # 同一根日K、同一個收盤價，分類卻變了 → 不是行情造成的
                     rule_change = (long_close is not None and last_logged.get((code, market))
                                    == (str(long_date), str(long_close)))
@@ -1011,7 +1024,7 @@ def main() -> None:
     basis = _data_basis(log_rows)
     save_state(new_state)
     append_signal_log(today, log_rows)
-    # 試單轉波段買進只寄信、不寫檔：這份紀錄只記四類分類的改變
+    # 試單與波段買進互轉只寄信、不寫檔：這份紀錄只記四類分類的改變
     append_signal_changes([c for c in long_changes if c["prev"] != c["new"]], "長期")
     # 規則衝突紀錄：寫檔失敗純屬附帶副產品，不影響本次通知主流程
     try:
