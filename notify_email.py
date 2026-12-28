@@ -62,7 +62,7 @@ import youtube_stock_mentions as ytm
 from contract_liability import compute_latest_change, fetch_contract_liability_trend
 from holding_shares import compute_consecutive_signals, fetch_major_holder_trend
 from multi_timeframe_check import full_check
-from sop_decision import RULES, classify_final
+from sop_decision import RULES, TRIAL_EXIT_CONDITIONS, classify_final
 from tw_time import taiwan_now, taiwan_today
 from stock_core import unique_watchlist
 
@@ -193,6 +193,16 @@ def save_state(state: dict) -> None:
     )
 
 
+def _load_last_logged() -> Dict[tuple, tuple]:
+    """signal_log.csv 每檔最後一筆長期紀錄：{(code, market): (date, close)}。
+    要在 append_signal_log() 寫入本次結果之前呼叫，拿到的才是「上一筆」。"""
+    if not SIGNAL_LOG_FILE.exists():
+        return {}
+    with open(SIGNAL_LOG_FILE, "r", newline="", encoding="utf-8") as f:
+        return {(r["code"], r["market"]): (r["date"], r["close"])
+                for r in csv.DictReader(f) if r["horizon"] == "長期"}
+
+
 def append_signal_log(today: str, rows: list) -> None:
     """
     每天執行都會呼叫（不管有沒有寄信），把每檔股票當天的收盤價、SOP
@@ -320,6 +330,26 @@ def _section_html(title: str, cards_html: str) -> str:
     return f'<h3 style="margin:20px 0 8px; color:#444; font-size:15px;">{title}</h3>{cards_html}'
 
 
+def _bucket_label(bucket: str, trial: bool) -> str:
+    """分類的顯示文字。只給信件用，存檔（state／signal_log／signal_changes）
+    一律存四類原文。"""
+    if not trial:
+        return bucket
+    return f"{bucket}（試單 {RULES['entry_rules']['sizing']['trial_pct']['value']:.0%}）"
+
+
+def _trial_exit_text() -> str:
+    conditions = " ".join(f"{n}{c}" for n, c in zip("①②③", TRIAL_EXIT_CONDITIONS))
+    return f"🔰 左側試單，不是波段買進。任一成立就先出場（本週期＝日線）：{conditions}"
+
+
+def _trial_exit_html() -> str:
+    return f'<div style="color:#b26a00; font-size:12px; margin-top:4px;">{_trial_exit_text()}</div>'
+
+
+RULE_CHANGE_NOTE = "⚙️ 規則更新造成，非行情變化"
+
+
 def build_first_run_email(today: str, new_state: dict, basis: str) -> tuple:
     rows = sorted(
         new_state.values(),
@@ -329,7 +359,9 @@ def build_first_run_email(today: str, new_state: dict, basis: str) -> tuple:
     plain_lines = [f"但丁股票SOP 通知已啟用（{today}）", basis, "", "今天的起始分類（長期）：", ""]
     for v in rows:
         badge = _source_badge(v.get("來源"))
-        plain_lines.append(f"・{badge}{v['名稱']}（{v['代碼']}）：長期={v['長期']}")
+        plain_lines.append(f"・{badge}{v['名稱']}（{v['代碼']}）：長期={_bucket_label(v['長期'], v.get('試單'))}")
+        if v.get("試單"):
+            plain_lines.append(f"　　{_trial_exit_text()}")
     plain_lines += ["", "之後只有分類「變化」時才會再寄信通知你。", "🔄 標記代表這是本週法人買賣超排行自動加入的股票。"]
     plain = "\n".join(plain_lines)
 
@@ -340,7 +372,9 @@ def build_first_run_email(today: str, new_state: dict, basis: str) -> tuple:
         cards += _card_html(
             style["icon"], style["color"], style["bg"],
             f"{badge}{v['名稱']}（{v['代碼']}）",
-            f'長期：<span style="color:{style["color"]}; font-weight:600;">{v["長期"]}</span>',
+            f'長期：<span style="color:{style["color"]}; font-weight:600;">'
+            f'{_bucket_label(v["長期"], v.get("試單"))}</span>'
+            f'{_trial_exit_html() if v.get("試單") else ""}',
         )
     html_body = cards + (
         '<p style="color:#888; font-size:13px; margin-top:16px;">'
@@ -384,8 +418,14 @@ def _changes_to_plain(changes: list) -> list:
         suffix = f"　[{c['source']}]" if badge else ""
         breakout_suffix = "　📐帶量突破確認" if c.get("breakout") else ""
         lines.append(
-            f"{style['icon']} {badge}{c['name']}（{c['code']}）：{c['prev']} → {c['new']}{suffix}{breakout_suffix}"
+            f"{style['icon']} {badge}{c['name']}（{c['code']}）："
+            f"{_bucket_label(c['prev'], c.get('prev_trial'))} → {_bucket_label(c['new'], c.get('trial'))}"
+            f"{suffix}{breakout_suffix}"
         )
+        if c.get("rule_change"):
+            lines.append(f"　　{RULE_CHANGE_NOTE}")
+        if c.get("trial"):
+            lines.append(f"　　{_trial_exit_text()}")
     return lines
 
 
@@ -402,11 +442,17 @@ def _changes_to_html(changes: list) -> str:
             '<div style="color:#5c6bc0; font-size:12px; margin-top:2px;">📐 帶量突破確認</div>'
             if c.get("breakout") else ""
         )
+        rule_change_html = (
+            f'<div style="color:#777; font-size:12px; margin-top:2px;">{RULE_CHANGE_NOTE}</div>'
+            if c.get("rule_change") else ""
+        )
+        trial_html = _trial_exit_html() if c.get("trial") else ""
         detail = (
-            f'<span style="color:#999;">{c["prev"]}</span>'
+            f'<span style="color:#999;">{_bucket_label(c["prev"], c.get("prev_trial"))}</span>'
             f' <span style="color:#bbb;">→</span> '
-            f'<span style="color:{style["color"]}; font-weight:700; font-size:15px;">{c["new"]}</span>'
-            f'{source_html}{breakout_html}'
+            f'<span style="color:{style["color"]}; font-weight:700; font-size:15px;">'
+            f'{_bucket_label(c["new"], c.get("trial"))}</span>'
+            f'{source_html}{breakout_html}{rule_change_html}{trial_html}'
         )
         cards += _card_html(style["icon"], style["color"], style["bg"],
                              f"{c['name']}（{c['code']}）", detail)
@@ -511,7 +557,8 @@ def _industry_group_alerts(long_changes: list, watchlist: list) -> list:
             if peer_code != c["code"] and peer_code in watchlist_by_code
         ]
         if peers:
-            alerts.append({"name": c["name"], "code": c["code"], "new": c["new"],
+            alerts.append({"name": c["name"], "code": c["code"],
+                            "new": _bucket_label(c["new"], c.get("trial")),
                             "group": group, "peers": peers})
     return alerts
 
@@ -720,7 +767,8 @@ def _check_long(code: str, market: str, api_token: str, fugle_api_key: str):
     真的接管，避免只看週+日就把「部分週期翻多」誤判成「加碼」。
     fugle_api_key為空字串、或market!="TW"時，full_check()會自動略過
     60分/5分，優雅退回只看週+日的舊行為。
-    回傳 (分類, 收盤, 資料日期, 是否帶量突破確認, 錯誤訊息)——資料日期是日K
+    回傳 (分類, 收盤, 資料日期, 是否帶量突破確認, 均線加碼衝突, 是否試單,
+    錯誤訊息)——資料日期是日K
     最後一根的實際交易日，用來讓 signal_log.csv 記錄真正的交易日而不是
     呼叫當下的系統日期（見 append_signal_log()）。「帶量突破確認」只要任一
     週期的三角收斂帶量突破事件成立就算True（見sop_decision.py Verdict.
@@ -746,10 +794,13 @@ def _check_long(code: str, market: str, api_token: str, fugle_api_key: str):
             d["均線加碼衝突"] for d in result.get("各週期明細", {}).values()
             if d.get("均線加碼衝突")
         ]
-        return (classify_final(result["最終建議"]), result.get("收盤"),
-                result.get("資料日期"), breakout, conflicts, None)
+        bucket = classify_final(result["最終建議"])
+        # 日線是試單、但被週線或60分/5分否決時，最終分類不是買進，就不算試單
+        trial = bucket == "買進" and bool(result.get("各週期明細", {}).get("日", {}).get("試單"))
+        return (bucket, result.get("收盤"),
+                result.get("資料日期"), breakout, conflicts, trial, None)
     except Exception as exc:  # noqa: BLE001
-        return None, None, None, False, [], str(exc)
+        return None, None, None, False, [], False, str(exc)
 
 
 def _check_holding(code: str, market: str):
@@ -846,6 +897,7 @@ def main() -> None:
         print(f"上櫃法人快照存檔發生例外（不影響本次通知）：{exc}")
 
     last_state = load_last_state()
+    last_logged = _load_last_logged()
     is_first_run = not last_state
 
     new_state = {}
@@ -858,13 +910,13 @@ def main() -> None:
     check_contract_liability_today = _is_monday_in_taiwan()
 
     def _check_one(name, code, market, source):
-        long_bucket, long_close, long_date, long_breakout, long_conflicts, long_err = _check_long(
-            code, market, api_token, fugle_api_key)
+        (long_bucket, long_close, long_date, long_breakout, long_conflicts, long_trial,
+         long_err) = _check_long(code, market, api_token, fugle_api_key)
         holding = _check_holding(code, market)
         contract_liability = _check_contract_liability(
             code, market, api_token, check_contract_liability_today)
         return (name, code, market, source, long_bucket, long_close, long_date, long_breakout,
-                long_conflicts, long_err, holding, contract_liability)
+                long_conflicts, long_trial, long_err, holding, contract_liability)
 
     watchlist = full_watchlist()
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
@@ -874,7 +926,7 @@ def main() -> None:
         ]
         for future in concurrent.futures.as_completed(futures):
             (name, code, market, source, long_bucket, long_close, long_date, long_breakout,
-             long_conflicts, long_err, holding, contract_liability) = future.result()
+             long_conflicts, long_trial, long_err, holding, contract_liability) = future.result()
 
             if long_err is not None:
                 errors.append(f"{name}（{code}）長期：{long_err}")
@@ -893,7 +945,7 @@ def main() -> None:
             # state檔的值」，下面判斷要不要觸發holding_changes通知，仍然
             # 只看這次「真的抓到」的holding，不會因為沿用舊值就誤觸發。
             holding_to_store = holding if holding is not None else (prev.get("大戶") if prev else None)
-            new_state[key] = {"名稱": name, "代碼": code, "長期": long_bucket,
+            new_state[key] = {"名稱": name, "代碼": code, "長期": long_bucket, "試單": long_trial,
                                "來源": source, "大戶": holding_to_store}
 
             log_rows.append({"name": name, "code": code, "market": market,
@@ -906,9 +958,14 @@ def main() -> None:
 
             if prev:
                 if prev.get("長期") and prev["長期"] != long_bucket:
+                    # 同一根日K、同一個收盤價，分類卻變了 → 不是行情造成的
+                    rule_change = (long_close is not None and last_logged.get((code, market))
+                                   == (str(long_date), str(long_close)))
                     long_changes.append({"name": name, "code": code, "market": market, "source": source,
                                           "prev": prev["長期"], "new": long_bucket, "close": long_close,
-                                          "breakout": long_breakout})
+                                          "breakout": long_breakout, "trial": long_trial,
+                                          "prev_trial": prev.get("試單"),
+                                          "rule_change": rule_change})
                 # 大戶持股是週頻資料，同一週內天天重跑不該重複寄信，只有
                 # 「這週的資料日期」跟上次記錄到的不一樣時才可能是新一週的
                 # 結果，才需要判斷這週夠不夠格觸發通知（見_holding_reason）。

@@ -183,6 +183,13 @@ class Verdict:
     # 算MA240）的均線清單（見_detect_overhead_ma_pressure）。None/[]語意跟
     # overhead_ma_pressure一致。跟hits分開放，不要混進同一個list裡。
     overhead_ma_pressure_indeterminate: Optional[List[dict]] = None
+    # conclusion 的「買進」來自試單例外（見_trial_entry_override）。結論字串刻意
+    # 維持「買進」不變，要區分試單與波段買進的顯示端（notify_email.py）讀這個旗標。
+    trial_entry: bool = False
+
+
+# 試單的出場條件（課程原話）。判讀但書與通知信共用同一份，避免兩邊寫的不一樣。
+TRIAL_EXIT_CONDITIONS = ("本週期平台過不去", "當日開盤價沒站穩", "日線跌破20MA且大盤整體偏弱")
 
 
 # ------------------------------------------------------------------
@@ -2989,8 +2996,9 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str,
             "⚠️ 這是左側位置的試單，不是波段買進，不可重押"
         )
         caveats.append(
-            "🔰 試單的出場條件（課程原話，進場同時就要訂好）：①本週期平台過不去 "
-            "②當日開盤價沒站穩 ③日線跌破20MA且大盤整體偏弱——任一成立就先出場，"
+            "🔰 試單的出場條件（課程原話，進場同時就要訂好）："
+            + " ".join(f"{n}{c}" for n, c in zip("①②③", TRIAL_EXIT_CONDITIONS))
+            + "——任一成立就先出場，"
             "等更好的價位或轉折再接回"
         )
 
@@ -3104,7 +3112,8 @@ def evaluate_timeframe(df: pd.DataFrame, timeframe_label: str,
                     suggested_exposure=suggested_exposure,
                     ma_add_conflict=ma_add_conflict,
                     overhead_ma_pressure=overhead_ma_pressure,
-                    overhead_ma_pressure_indeterminate=overhead_ma_pressure_indeterminate)
+                    overhead_ma_pressure_indeterminate=overhead_ma_pressure_indeterminate,
+                    trial_entry=trial_entry)
 
 
 # ------------------------------------------------------------------
@@ -3386,7 +3395,7 @@ def combine_timeframes(verdicts: Dict[str, Verdict]) -> dict:
     detail = {
         tf: {"結論": v.conclusion, "信心": v.confidence, "理由": v.reasons, "但書": v.caveats,
              "帶量突破": v.volume_breakout_confirmed, "建議曝險": v.suggested_exposure,
-             "均線加碼衝突": v.ma_add_conflict}
+             "均線加碼衝突": v.ma_add_conflict, "試單": v.trial_entry}
         for tf, v in verdicts.items()
     }
 
