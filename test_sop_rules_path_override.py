@@ -20,6 +20,17 @@ import pytest
 import yaml
 
 
+@pytest.fixture(autouse=True)
+def _restore_module():
+    """reload 會換掉 RULES、Verdict 等物件，但其他測試檔在 import 時已經拿到
+    舊的那份，之後改 RULES 就會改到沒人在讀的物件。測完把原物件放回去。"""
+    import sop_decision
+    original = dict(vars(sop_decision))
+    yield
+    vars(sop_decision).clear()
+    vars(sop_decision).update(original)
+
+
 @pytest.fixture
 def pinned(tmp_path):
     """複製一份現行規則、把兩個開關關掉，回傳路徑。"""
