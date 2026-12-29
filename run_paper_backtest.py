@@ -168,6 +168,9 @@ def _parse_args():
                     help="試單部位套用它自己的出場條件：all，或逗號分隔的 "
                          f"{'/'.join(TRIAL_EXIT_KEYS)}（平台過不去／今開沒站穩／"
                          "日線跌破20MA且大盤偏弱）。預設不套用。波段部位不受影響")
+    p.add_argument("--trial-sizing", action="store_true",
+                    help="試單買進套用 sop_rules.yaml 的 sizing.trial_pct 當單檔部位上限"
+                         "（占淨值）。預設不套用＝試單跟波段用同一個上限")
     p.add_argument("--token", default=None, help="FinMind token（預設讀 FINMIND_TOKEN）")
     return p.parse_args()
 
@@ -319,7 +322,7 @@ def _adj_factor(df_day_slice) -> float:
 def _replay(dates, signals_for, price_lookup, account, initial_capital: float,
              costs: dict, universe_version: str = "",
              priority: dict = None, min_momentum_rank: float = None,
-             trial_exit: bool = False) -> dict:
+             trial_exit: bool = False, trial_pct: float = None) -> dict:
     """逐日回放：①算當下淨值 ②取這天的訊號 ③下單 ④**只用「到今天為止」的
     交易日**去試成交 ⑤成交當天入帳 ⑥記下當天收盤後的淨值快照。
 
@@ -370,7 +373,8 @@ def _replay(dates, signals_for, price_lookup, account, initial_capital: float,
                                pending_codes={o.code for o in pending},
                                priority=priority,
                                min_momentum_rank=min_momentum_rank,
-                               trial_codes=_trial_codes(all_fills) if trial_exit else None)
+                               trial_codes=_trial_codes(all_fills) if trial_exit else None,
+                               trial_pct=trial_pct)
         for sk in plan.skipped:
             key = sk["binding_constraint"]
             skipped_counts[key] = skipped_counts.get(key, 0) + 1
@@ -551,7 +555,7 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
         priority_sort_key: str = None,
         max_holdings_count: int = None,
         min_momentum_rank: float = None,
-        trial_exit: tuple = ()) -> dict:
+        trial_exit: tuple = (), trial_pct: float = None) -> dict:
     """跑一組情境。ctx 不給就自己建一份（單組情境時這樣最簡單）；要跑多組
     情境的呼叫端請自己 prepare_context() 一次、每組都傳同一個 ctx 進來，
     否則同一份判讀會被重算 N 遍（見 prepare_context 的 docstring）。"""
@@ -594,7 +598,7 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
     replayed = _replay(dates, _signals_for, price_lookup, account, initial_capital, costs,
                         universe_version=_universe_version(mode, universe),
                         priority=priority, min_momentum_rank=min_momentum_rank,
-                        trial_exit=bool(trial_exit))
+                        trial_exit=bool(trial_exit), trial_pct=trial_pct)
     all_fills = replayed["fills"]
     exit_reasons = replayed["exit_reasons"]
     skipped_counts = replayed["skipped"]
@@ -663,6 +667,7 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
         "max_holdings_count": account.max_holdings_count,
         "min_momentum_rank": min_momentum_rank,
         "trial_exit": trial_exit,
+        "trial_pct": trial_pct,
         "initial_capital": initial_capital,
         "dates": dates, "fills": all_fills, "closed": closed, "stats": stats,
         "gate": gate, "equity_curve": equity_curve, "final_equity": final_equity,
@@ -862,6 +867,8 @@ def _print_summary(r: dict) -> None:
               "（母體＝整個股票池；2026-12-26課程「挑技術面最強勢的領漲股」）")
     if r.get("trial_exit"):
         print(f"試單出場條件 {'+'.join(r['trial_exit'])}（只套用在試單部位）")
+    if r.get("trial_pct") is not None:
+        print(f"試單部位上限 淨值的 {r['trial_pct']:.0%}（波段仍照單檔上限）")
     print(f"同日搶空位的排序依據 {r['priority_sort_key']}"
           + ("（20日均成交值，預設）" if r["priority_sort_key"] == "avg_trade_value_20d"
              else "（20日報酬率，強弱排序）"))
@@ -987,6 +994,11 @@ def _trial_exit_keys(raw) -> tuple:
     return tuple(k for k in TRIAL_EXIT_KEYS if k in parts)
 
 
+def _trial_pct(enabled: bool):
+    """--trial-sizing 的值 → 試單部位上限。數字的單一來源是 sop_rules.yaml。"""
+    return RULES["entry_rules"]["sizing"]["trial_pct"]["value"] if enabled else None
+
+
 def _output_tag(r: dict) -> str:
     """輸出檔名的區辨字串。**每一條情境軸都要在裡面**——少一條，那一軸的不同組
     就會互相蓋掉（2026-12-26 加了 --priority-sort-key 之後，momentum 那趟就把
@@ -997,7 +1009,8 @@ def _output_tag(r: dict) -> str:
             f"_{r['priority_sort_key']}_hold{r['max_holdings_count']}"
             + ("" if r.get("min_momentum_rank") is None
                else f"_mom{r['min_momentum_rank']}")
-            + (f"_trialexit-{'-'.join(r['trial_exit'])}" if r.get("trial_exit") else ""))
+            + (f"_trialexit-{'-'.join(r['trial_exit'])}" if r.get("trial_exit") else "")
+            + ("" if r.get("trial_pct") is None else f"_trialpct{r['trial_pct']}"))
 
 
 def _write_outputs(r: dict) -> None:
@@ -1054,7 +1067,8 @@ if __name__ == "__main__":
                               priority_sort_key=args.priority_sort_key,
                               max_holdings_count=holdings,
                               min_momentum_rank=args.min_momentum_rank,
-                              trial_exit=trial_exit)
+                              trial_exit=trial_exit,
+                              trial_pct=_trial_pct(args.trial_sizing))
                 result["stop_scenario"] = stop or "default"
                 _print_summary(result)
                 _write_outputs(result)

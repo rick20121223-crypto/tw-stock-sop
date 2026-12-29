@@ -53,7 +53,7 @@ ETF 判斷用「代號以 00 開頭」——跟 backtest/data_fetch._is_ordinary
 證交稅率（ETF 0.1% vs 一般股 0.3%）。
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Dict, List, Optional
 
@@ -192,7 +192,8 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
                  min_stop_distance_pct: Optional[float] = None,
                  priority: Optional[Dict] = None,
                  min_momentum_rank: Optional[float] = None,
-                 trial_codes: Optional[set] = None) -> PlanResult:
+                 trial_codes: Optional[set] = None,
+                 trial_pct: Optional[float] = None) -> PlanResult:
     """把某一天的訊號轉成委託單。純函式：不讀寫任何帳本、不打API。
 
     account：需要有 max_loss_pct / max_position_pct / max_holdings_count
@@ -217,6 +218,9 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
     trial_codes：目前持倉裡屬於**試單**的代號。這些部位多一條出場路徑：當天
     row.trial_exits 有任一條成立就全部出場，而且當天不買回（試單訊號會連續
     好幾天都在，同一天賣掉又買回只是白繳成本）。不傳＝不套用，零行為變更。
+    trial_pct：試單買進的單檔部位上限（占淨值）。只會比帳戶上限更緊，不會放寬；
+    管的是「買完之後的總部位」，所以試單訊號連續出現也疊不上去。單筆風險與現金
+    限制照舊。None＝試單跟波段用同一個上限，零行為變更。
     priority：{"sort_key": ..., "descending": ...}，同日訊號搶空位時的排序
     依據。不傳就從 trading_rules.yaml 的 priority 讀（設定檔是單一來源，
     跟 lot_mode / min_stop_distance_pct 同一個做法）。回測要跑排序對照時
@@ -340,6 +344,10 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
     for candidate in ranked:
         row: SignalRow = candidate["row"]
         is_add = row.code in held
+        sizing_account = account
+        if trial_pct is not None and row.trial_entry:
+            sizing_account = replace(account, max_position_pct=min(
+                account.max_position_pct, trial_pct))
         sized = calc_position_size(
             equity=equity, entry_price=row.close, stop_loss=row.stop_loss,
             cash_available=remaining_cash,
@@ -347,7 +355,7 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
             # calc_position_size() 的 docstring 要求呼叫端自己處理這件事，
             # 傳 0 就是「這筆不檢查檔數」。
             current_holdings_count=0 if is_add else holdings_count,
-            account=account, lot_mode=lot_mode,
+            account=sizing_account, lot_mode=lot_mode,
             min_stop_distance_pct=min_stop_distance_pct,
             # 單檔部位上限要扣掉已持有市值，管的是「加完之後的總部位」。
             # 不傳這個的話同一檔連續加碼可以疊到遠超過上限（2026-12-19
