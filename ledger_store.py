@@ -76,6 +76,7 @@ class Order:
     created_at: Optional[datetime] = None
     universe_version: str = ""  # 產生這張委託當時使用的股票池版本（見trading_rules.yaml的stock_pool.version_tag）
     defer_reason: str = ""  # status為deferred/cancelled時，記錄是哪種原因(見fill_rules.FillOutcome.defer_reason，例如"跌停"/"處置或暫停交易或下市")。放最後面是遵守模組docstring的欄位順序規則
+    trial_entry: bool = False  # 買單來自試單例外（見sop_decision.Verdict.trial_entry），不是波段買進
 
 
 @dataclass
@@ -231,6 +232,7 @@ def _row_to_order(row: dict) -> Order:
         universe_version=_s(row.get("universe_version", "")),
         created_at=datetime.fromisoformat(_s(row["created_at"])) if row.get("created_at") else None,
         defer_reason=_s(row.get("defer_reason", "")),
+        trial_entry=_s(row.get("trial_entry")) in ("True", "true", "1"),
     )
 
 
@@ -270,6 +272,7 @@ def _row_to_fill(row: dict) -> Fill:
         is_disposition=_s(row.get("is_disposition")) in ("True", "true", "1"),
         slippage_amount=float(row["slippage_amount"]) if row.get("slippage_amount") else 0.0,
         next_day_open_price=float(row["next_day_open_price"]) if row.get("next_day_open_price") else None,
+        trial_entry=_s(row.get("trial_entry")) in ("True", "true", "1"),
     )
 
 

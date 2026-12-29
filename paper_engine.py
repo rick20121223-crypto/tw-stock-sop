@@ -78,6 +78,7 @@ SELL_SIGNALS = ("賣出減碼",)
 # 停損出場的理由字串。跟 SOP 的「賣出減碼」分開記，事後才分得出一筆出場是
 # 結構轉弱還是風險控制。
 STOP_EXIT_REASON = "停損出場"
+TRIAL_EXIT_REASON = "試單出場"
 
 _STOP_LOSS_MA = RULES["entry_rules"]["trial"]["failure_exit"]["stop_loss_ma"]
 _PRIORITY = TRADING_RULES["priority"]
@@ -104,6 +105,10 @@ class SignalRow:
     # 紙上交易與 pages/ 的呼叫端不傳，那些情境本來就沒有在搶空位。
     momentum_20d: float = 0.0
     entry_reason_detail: str = ""
+    trial_entry: bool = False          # 這天的買訊來自試單例外（Verdict.trial_entry）
+    # 這天成立的試單出場條件（sop_decision.trial_exit_triggers 的鍵）。只有
+    # plan_orders 的 trial_codes 點名的部位會用到。
+    trial_exits: tuple = ()
 
 
 # priority.sort_key -> 從 SignalRow 取哪個值。2026-12-26 之前這裡是寫死的
@@ -186,7 +191,8 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
                  pending_codes: Optional[set] = None,
                  min_stop_distance_pct: Optional[float] = None,
                  priority: Optional[Dict] = None,
-                 min_momentum_rank: Optional[float] = None) -> PlanResult:
+                 min_momentum_rank: Optional[float] = None,
+                 trial_codes: Optional[set] = None) -> PlanResult:
     """把某一天的訊號轉成委託單。純函式：不讀寫任何帳本、不打API。
 
     account：需要有 max_loss_pct / max_position_pct / max_holdings_count
@@ -208,6 +214,9 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
     來源是2026-12-26課程「挑技術面最強勢的領漲股」；這是**門檻**不是排序，
     跟 priority.sort_key="momentum_20d" 是兩回事（那個只決定誰先拿到空位，
     弱勢股照買）。只擋買進不擋賣出——跟流動性門檻同一個設計。
+    trial_codes：目前持倉裡屬於**試單**的代號。這些部位多一條出場路徑：當天
+    row.trial_exits 有任一條成立就全部出場，而且當天不買回（試單訊號會連續
+    好幾天都在，同一天賣掉又買回只是白繳成本）。不傳＝不套用，零行為變更。
     priority：{"sort_key": ..., "descending": ...}，同日訊號搶空位時的排序
     依據。不傳就從 trading_rules.yaml 的 priority 讀（設定檔是單一來源，
     跟 lot_mode / min_stop_distance_pct 同一個做法）。回測要跑排序對照時
@@ -232,19 +241,31 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
     held = {p.code: p for p in positions}
     stops = position_stops or {}
     pending = pending_codes or set()
+    trials = trial_codes or set()
+    trial_exited = set()
     result = PlanResult()
 
     # --- 賣出：①收盤跌破停損價 或 ②訊號轉為賣出減碼 -> 全部出場
     #     兩個條件同一天都成立時只下一張單，理由記「停損出場」——風險控制的
     #     優先序高於結構判讀，而且兩者的動作與價格完全一樣。
+    #     ③試單部位的出場條件成立。排在最後：①②本來就會出場的不記成試單出場，
+    #     「試單出場」的筆數才等於這條規則真正多出來的出場。
     for row in signals:
         if row.code not in held or row.code in pending:
             continue
         stop = stops.get(row.code)
         hit_stop = stop is not None and row.close <= stop
-        if not hit_stop and row.signal not in SELL_SIGNALS:
+        hit_trial = row.code in trials and bool(row.trial_exits)
+        if hit_trial:
+            trial_exited.add(row.code)
+        if hit_stop:
+            reason = STOP_EXIT_REASON
+        elif row.signal in SELL_SIGNALS:
+            reason = row.signal
+        elif hit_trial:
+            reason = f"{TRIAL_EXIT_REASON}({'+'.join(row.trial_exits)})"
+        else:
             continue
-        reason = STOP_EXIT_REASON if hit_stop else row.signal
         detail = row.entry_reason_detail
         if hit_stop:
             detail = f"收盤 {row.close:.2f} 跌破停損價 {stop:.2f}｜{detail}"
@@ -270,6 +291,14 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
                 "code": row.code, "signal": row.signal,
                 "binding_constraint": "pending_order",
                 "reasons": ["這檔還有在途委託（下了還沒成交），成交前不再下單"],
+                "priority_rank": None,
+            })
+            continue
+        if row.code in trial_exited:
+            result.skipped.append({
+                "code": row.code, "signal": row.signal,
+                "binding_constraint": "trial_exit",
+                "reasons": ["試單出場條件今天成立，當天不買回"],
                 "priority_rank": None,
             })
             continue
@@ -340,7 +369,7 @@ def plan_orders(as_of_date: date, account, equity: float, cash: float,
             planned_stop_loss=row.stop_loss, requested_shares=sized.shares,
             priority_rank=candidate["priority_rank"],
             priority_reason=candidate["priority_reason"],
-            universe_version=universe_version,
+            universe_version=universe_version, trial_entry=row.trial_entry,
         ))
         remaining_cash -= row.close * sized.shares
         if not is_add:
@@ -398,6 +427,6 @@ def execute_orders(orders: List[Order], trading_dates: List[date],
             planned_stop_loss=order.planned_stop_loss if order.side == "買" else None,
             exit_reason=order.entry_reason if order.side == "賣" else "",
             order_id=order.id, universe_version=order.universe_version,
-            slippage_amount=slippage_amount,
+            slippage_amount=slippage_amount, trial_entry=order.trial_entry,
         ))
     return fills

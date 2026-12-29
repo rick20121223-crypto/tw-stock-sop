@@ -102,7 +102,7 @@ from performance import (
     max_drawdown_from_equity,
 )
 from performance import TRADING_RULES
-from sop_decision import RULES, classify_final
+from sop_decision import RULES, TRIAL_EXIT_KEYS, classify_final, trial_exit_triggers
 from stock_core import STOCK_NAME_MAP, unique_watchlist
 
 OUTPUT_DIR = Path(__file__).parent / "backtest" / "output" / "paper_backtest"
@@ -164,6 +164,10 @@ def _parse_args():
                          "（0.3＝前30%%，母體是整個股票池）。預設不篩。"
                          "對應2026-12-26課程「挑技術面最強勢的領漲股」——"
                          "⚠️這是門檻不是排序，跟 --priority-sort-key 是兩回事")
+    p.add_argument("--trial-exit", default=None,
+                    help="試單部位套用它自己的出場條件：all，或逗號分隔的 "
+                         f"{'/'.join(TRIAL_EXIT_KEYS)}（平台過不去／今開沒站穩／"
+                         "日線跌破20MA且大盤偏弱）。預設不套用。波段部位不受影響")
     p.add_argument("--token", default=None, help="FinMind token（預設讀 FINMIND_TOKEN）")
     return p.parse_args()
 
@@ -314,7 +318,8 @@ def _adj_factor(df_day_slice) -> float:
 
 def _replay(dates, signals_for, price_lookup, account, initial_capital: float,
              costs: dict, universe_version: str = "",
-             priority: dict = None, min_momentum_rank: float = None) -> dict:
+             priority: dict = None, min_momentum_rank: float = None,
+             trial_exit: bool = False) -> dict:
     """逐日回放：①算當下淨值 ②取這天的訊號 ③下單 ④**只用「到今天為止」的
     交易日**去試成交 ⑤成交當天入帳 ⑥記下當天收盤後的淨值快照。
 
@@ -364,7 +369,8 @@ def _replay(dates, signals_for, price_lookup, account, initial_capital: float,
                                position_stops=_position_stops(all_fills, positions),
                                pending_codes={o.code for o in pending},
                                priority=priority,
-                               min_momentum_rank=min_momentum_rank)
+                               min_momentum_rank=min_momentum_rank,
+                               trial_codes=_trial_codes(all_fills) if trial_exit else None)
         for sk in plan.skipped:
             key = sk["binding_constraint"]
             skipped_counts[key] = skipped_counts.get(key, 0) + 1
@@ -394,7 +400,8 @@ def _replay(dates, signals_for, price_lookup, account, initial_capital: float,
 
 def prepare_context(mode: str, api_token: str, start: str, end: str,
                      signal_price: str = "adjusted", measure_basis_diff: bool = False,
-                     universe: str = "core", universe_top_n: int = 100) -> dict:
+                     universe: str = "core", universe_top_n: int = 100,
+                     trial_exit: bool = False) -> dict:
     """載入資料 ＋ 建好所有情境共用的東西，回傳一個可重複使用的 ctx。
 
     為什麼要分出來：訊號判讀跟 --stop-scenario / --slippage **完全無關**
@@ -453,8 +460,12 @@ def prepare_context(mode: str, api_token: str, start: str, end: str,
                 if (not start or day >= start) and (not end or day <= end):
                     price_gaps.append((code, day, float(row["pct_change"])))
 
+    # 只有要跑試單出場時才抓大盤（沒開的話不多一個會失敗的資料來源）
+    market_weak = _load_market_weak(dates) if trial_exit else None
+
     return {
         "mode": mode, "universe": universe, "signal_price": signal_price,
+        "market_weak": market_weak,
         "measure_basis_diff": measure_basis_diff,
         "loaded": loaded, "other_loaded": other_loaded, "errors": errors,
         "dates": dates, "price_lookup": price_lookup, "price_tables": price_tables,
@@ -524,6 +535,10 @@ def _signal_rows(ctx: dict, as_of: str) -> list:
             # day_slice 已經被 evaluate_as_of 切到 as_of，所以這裡天生沒有前視
             "momentum": _momentum_20d(day_slice),
             "detail": result["最終建議"],
+            # 跟 notify_email 同一個定義：日線是試單、而且沒被其他週期否決
+            "trial": signal == "買進" and result["各週期明細"]["日"]["試單"],
+            "trial_exits": (() if ctx["market_weak"] is None else
+                            trial_exit_triggers(day_slice, ctx["market_weak"][as_of])),
         })
     ctx["signal_rows"][as_of] = rows
     return rows
@@ -535,13 +550,18 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
         universe_top_n: int = 100, ctx: dict = None,
         priority_sort_key: str = None,
         max_holdings_count: int = None,
-        min_momentum_rank: float = None) -> dict:
+        min_momentum_rank: float = None,
+        trial_exit: tuple = ()) -> dict:
     """跑一組情境。ctx 不給就自己建一份（單組情境時這樣最簡單）；要跑多組
     情境的呼叫端請自己 prepare_context() 一次、每組都傳同一個 ctx 進來，
     否則同一份判讀會被重算 N 遍（見 prepare_context 的 docstring）。"""
     if ctx is None:
         ctx = prepare_context(mode, api_token, start, end, signal_price,
-                               measure_basis_diff, universe, universe_top_n)
+                               measure_basis_diff, universe, universe_top_n,
+                               trial_exit=bool(trial_exit))
+    if trial_exit and ctx["market_weak"] is None:
+        raise ValueError("要套用試單出場，但 ctx 沒有載入大盤多空"
+                         "（prepare_context 要帶 trial_exit=True）")
     loaded = ctx["loaded"]
     errors = ctx["errors"]
     dates = ctx["dates"]
@@ -562,7 +582,9 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
                               close=r["close"], stop_loss=r["stops"][stop_scenario],
                               avg_trade_value_20d=r["turnover"],
                               momentum_20d=r["momentum"],
-                              entry_reason_detail=r["detail"])
+                              entry_reason_detail=r["detail"],
+                              trial_entry=r["trial"],
+                              trial_exits=tuple(k for k in r["trial_exits"] if k in trial_exit))
                  for r in _signal_rows(ctx, as_of)]
 
     # 排序依據：不給就用 trading_rules.yaml 的預設（成交值）。跑排序對照時
@@ -571,7 +593,8 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
         "sort_key": priority_sort_key, "descending": pe._PRIORITY["descending"]}
     replayed = _replay(dates, _signals_for, price_lookup, account, initial_capital, costs,
                         universe_version=_universe_version(mode, universe),
-                        priority=priority, min_momentum_rank=min_momentum_rank)
+                        priority=priority, min_momentum_rank=min_momentum_rank,
+                        trial_exit=bool(trial_exit))
     all_fills = replayed["fills"]
     exit_reasons = replayed["exit_reasons"]
     skipped_counts = replayed["skipped"]
@@ -639,6 +662,7 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
         "priority_sort_key": priority_sort_key or pe._PRIORITY["sort_key"],
         "max_holdings_count": account.max_holdings_count,
         "min_momentum_rank": min_momentum_rank,
+        "trial_exit": trial_exit,
         "initial_capital": initial_capital,
         "dates": dates, "fills": all_fills, "closed": closed, "stats": stats,
         "gate": gate, "equity_curve": equity_curve, "final_equity": final_equity,
@@ -669,6 +693,53 @@ def _position_stops(fills, positions) -> dict:
         if f.side == "買" and f.code in held and f.planned_stop_loss is not None:
             stops[f.code] = float(f.planned_stop_loss)
     return stops
+
+
+def _trial_codes(fills) -> set:
+    """目前持倉裡的**試單**部位：這一輪持有期間的每一次買進都是試單。
+
+    只要有一筆波段買進就算波段部位，不分先後：試單後補上波段買進是升級；
+    波段部位後來又出現試單訊號加碼，也不能因此被試單的出場條件洗掉。
+    """
+    shares, trial = {}, {}
+    for f in fills:
+        if f.side == "買":
+            trial[f.code] = f.trial_entry and (not shares.get(f.code) or trial[f.code])
+            shares[f.code] = shares.get(f.code, 0) + f.shares
+        else:
+            shares[f.code] -= f.shares
+    return {code for code, n in shares.items() if n and trial[code]}
+
+
+MARKET_MA = 35
+MARKET_SLOPE_LOOKBACK = 3
+
+
+def _market_weak_by_date(index_df, dates) -> dict:
+    """{日期: 大盤是否偏弱}。偏弱＝收盤 < MA35 且 MA35 下彎，跟
+    test_exposure_signals_bear_regime.market_regime() 的「空頭」同一個定義。
+
+    dates 裡任何一天算不出來就 raise：fetch_taiex_one_day() 抓取失敗時只回
+    None、那天會靜默不見，當成「不偏弱」就等於在最該出場時不出場。
+    """
+    df = index_df.sort_values("date")
+    ma = df["close"].rolling(MARKET_MA).mean()
+    previous = ma.shift(MARKET_SLOPE_LOOKBACK)
+    weak = (df["close"] < ma) & (ma < previous)
+    by_date = {d: bool(w) for d, w, ok in zip(df["date"], weak, previous.notna()) if ok}
+    missing = [d for d in dates if d not in by_date]
+    if missing:
+        raise RuntimeError(f"有 {len(missing)} 個交易日算不出大盤多空（加權指數缺資料"
+                           f"或暖身不足）：{missing[:10]}")
+    return {d: by_date[d] for d in dates}
+
+
+def _load_market_weak(dates) -> dict:
+    from backtest.taiex import fetch_taiex_history
+
+    # 100 個日曆天 > MA35 + 斜率回看需要的 38 個交易日（含春節長假）
+    start = (date.fromisoformat(dates[0]) - timedelta(days=100)).isoformat()
+    return _market_weak_by_date(fetch_taiex_history(start, dates[-1]), dates)
 
 
 def _universe_version(mode: str, universe: str) -> str:
@@ -789,6 +860,8 @@ def _print_summary(r: dict) -> None:
     if r.get("min_momentum_rank") is not None:
         print(f"相對強度門檻 只買當天動能前 {r['min_momentum_rank']:.0%}"
               "（母體＝整個股票池；2026-12-26課程「挑技術面最強勢的領漲股」）")
+    if r.get("trial_exit"):
+        print(f"試單出場條件 {'+'.join(r['trial_exit'])}（只套用在試單部位）")
     print(f"同日搶空位的排序依據 {r['priority_sort_key']}"
           + ("（20日均成交值，預設）" if r["priority_sort_key"] == "avg_trade_value_20d"
              else "（20日報酬率，強弱排序）"))
@@ -901,6 +974,19 @@ def _holdings_axis(raw) -> list:
     return values
 
 
+def _trial_exit_keys(raw) -> tuple:
+    """--trial-exit 的值 → 要套用的條件鍵（依 TRIAL_EXIT_KEYS 的順序）。"""
+    if raw is None:
+        return ()
+    if raw == "all":
+        return TRIAL_EXIT_KEYS
+    parts = raw.split(",")
+    unknown = [p for p in parts if p not in TRIAL_EXIT_KEYS]
+    if unknown:
+        raise ValueError(f"--trial-exit 只接受 all 或 {TRIAL_EXIT_KEYS}，收到 {raw!r}")
+    return tuple(k for k in TRIAL_EXIT_KEYS if k in parts)
+
+
 def _output_tag(r: dict) -> str:
     """輸出檔名的區辨字串。**每一條情境軸都要在裡面**——少一條，那一軸的不同組
     就會互相蓋掉（2026-12-26 加了 --priority-sort-key 之後，momentum 那趟就把
@@ -910,7 +996,8 @@ def _output_tag(r: dict) -> str:
             f"_slip{r['slippage_pct']}_{r['signal_price']}"
             f"_{r['priority_sort_key']}_hold{r['max_holdings_count']}"
             + ("" if r.get("min_momentum_rank") is None
-               else f"_mom{r['min_momentum_rank']}"))
+               else f"_mom{r['min_momentum_rank']}")
+            + (f"_trialexit-{'-'.join(r['trial_exit'])}" if r.get("trial_exit") else ""))
 
 
 def _write_outputs(r: dict) -> None:
@@ -946,12 +1033,14 @@ if __name__ == "__main__":
         stop_scenarios = [args.stop_scenario]
     slippages = [float(x) for x in args.slippage.split(",")]
     holdings_axis = _holdings_axis(args.max_holdings)
+    trial_exit = _trial_exit_keys(args.trial_exit)
 
     # 判讀只算一次，所有情境共用（見 prepare_context 的 docstring）
     ctx = prepare_context(args.mode, token, args.start, args.end,
                            signal_price=args.signal_price,
                            measure_basis_diff=args.measure_price_basis_diff,
-                           universe=args.universe, universe_top_n=args.universe_top_n)
+                           universe=args.universe, universe_top_n=args.universe_top_n,
+                           trial_exit=bool(trial_exit))
 
     for stop in stop_scenarios:
         for slip in slippages:
@@ -964,7 +1053,8 @@ if __name__ == "__main__":
                               universe_top_n=args.universe_top_n, ctx=ctx,
                               priority_sort_key=args.priority_sort_key,
                               max_holdings_count=holdings,
-                              min_momentum_rank=args.min_momentum_rank)
+                              min_momentum_rank=args.min_momentum_rank,
+                              trial_exit=trial_exit)
                 result["stop_scenario"] = stop or "default"
                 _print_summary(result)
                 _write_outputs(result)

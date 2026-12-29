@@ -124,6 +124,7 @@ class Fill:
     is_disposition: bool = False  # 成交當時是否為處置股（複查後新規則：處置股可買進，但要標記）
     slippage_amount: float = 0.0  # 這筆成交已經套用的滑價總金額（見apply_slippage()），0=沒有滑價
     next_day_open_price: Optional[float] = None  # 這筆訊號次日的開盤價，只用於敏感度對照（見apply_next_day_open_price()），不影響主帳本的price/損益。None=還沒補登或查無資料。放最後面是遵守ledger_store.py docstring的欄位順序規則
+    trial_entry: bool = False  # 買方：這筆是試單進場（從originating order複製），部位才套得到試單自己的出場條件
 
 
 @dataclass

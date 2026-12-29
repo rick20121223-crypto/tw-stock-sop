@@ -190,6 +190,8 @@ class Verdict:
 
 # 試單的出場條件（課程原話）。判讀但書與通知信共用同一份，避免兩邊寫的不一樣。
 TRIAL_EXIT_CONDITIONS = ("本週期平台過不去", "當日開盤價沒站穩", "日線跌破20MA且大盤整體偏弱")
+# 上面三條依序對應的鍵，給 trial_exit_triggers() 與回測的 --trial-exit 用。
+TRIAL_EXIT_KEYS = ("platform", "open", "ma20")
 
 
 # ------------------------------------------------------------------
@@ -2310,6 +2312,37 @@ def _trial_entry_override(tf: str, key_ma_down_veto: bool, other_hard_sell: bool
         return False
     return bool(has_left_side_support and held_above_open
                 and indicator_turn and not extreme_deviation)
+
+
+def trial_exit_triggers(df_day: pd.DataFrame, market_weak: Optional[bool]) -> Tuple[str, ...]:
+    """日線最後一根K棒上，試單的三條出場條件成立了哪幾條（TRIAL_EXIT_KEYS 的鍵）。
+
+    課程只給了那三句話，操作化是本程式的選擇：
+      platform  最高價進到整理平台壓力 tolerance_pct 以內、收盤仍在壓力下方。
+                跟 _detect_platform_reject_ma_confirm 的「測試失敗」同一個定義，
+                也同樣只認「整理平台」，單次前高不算。還沒碰到平台不算過不去。
+      open      收盤 < 當天今開（進場條件是收盤 >= 今開，同一條界線的反面）。
+      ma20      收盤 < 日線 MA20 且大盤偏弱。看的是**狀態**不是跌破那一根，
+                所以進場時就已經在 MA20 之下的試單，大盤偏弱時隔天就會出場。
+
+    market_weak 不知道（None）時直接 raise：當成多頭的話，條件③會在最該出場的
+    時候靜默不成立。
+    """
+    if market_weak is None:
+        raise ValueError("大盤多空未知，無法判定試單的出場條件③（日線跌破20MA且大盤偏弱）")
+    latest = df_day.iloc[-1]
+    close = latest["close"]
+
+    platform_failed = False
+    levels = _find_platform_support_resistance(df_day, "日", latest)
+    if levels is not None:
+        tolerance = RULES["indicators"]["left_side_platform"]["tolerance_pct"]
+        platform_failed = any(
+            src == _PLATFORM_LABEL and close < level <= latest["max"] / (1 - tolerance)
+            for level, src in levels[1])
+
+    hits = (platform_failed, close < latest["今開"], close < latest["MA20"] and market_weak)
+    return tuple(key for key, hit in zip(TRIAL_EXIT_KEYS, hits) if hit)
 
 
 def _platform_priority_override(key_ma_down_veto: bool, other_hard_sell: bool,
