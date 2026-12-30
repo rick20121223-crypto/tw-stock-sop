@@ -46,7 +46,7 @@ def _setup(monkeypatch, tmp_path):
     # 「觀望」→「賣出減碼」：製造一筆長期異動，讓 main() 真的走到寄信那段
     monkeypatch.setattr(notify_email, "_check_long",
                         lambda code, market, token, key: (
-                            "賣出減碼", _CLOSE, "2026-12-26", None, [], False, None))
+                            "賣出減碼", _CLOSE, "2026-12-26", None, [], False, None, None))
     monkeypatch.setattr(notify_email, "_check_holding", lambda code, market: None)
     monkeypatch.setattr(notify_email, "_check_contract_liability",
                         lambda code, market, token, check_today: None)

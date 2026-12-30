@@ -60,7 +60,7 @@ def test_check_long_trial_flag(monkeypatch, final, trial_by_tf, expected):
         "各週期明細": {tf: {"試單": t} for tf, t in trial_by_tf.items()},
     })
 
-    *_rest, trial, err = notify_email._check_long("2330", "TW", "", "")
+    *_rest, trial, _key_event, err = notify_email._check_long("2330", "TW", "", "")
 
     assert err is None
     assert trial is expected
@@ -96,8 +96,8 @@ def _run_main(monkeypatch, tmp_path, new, trial=False, prev="觀望", prev_trial
     monkeypatch.setattr(notify_email, "full_watchlist", lambda: list(watchlist))
     monkeypatch.setattr(
         notify_email, "_check_long",
-        lambda code, *a: ((new, close, "2026-12-24", False, [], trial, None) if code == "2330"
-                          else ("觀望", 50.0, "2026-12-24", False, [], False, None)))
+        lambda code, *a: ((new, close, "2026-12-24", False, [], trial, None, None) if code == "2330"
+                          else ("觀望", 50.0, "2026-12-24", False, [], False, None, None)))
     monkeypatch.setattr(notify_email, "_check_holding", lambda *a: None)
     monkeypatch.setattr(notify_email, "_check_contract_liability", lambda *a: None)
     monkeypatch.setattr(notify_email, "_load_my_holdings", lambda: {})

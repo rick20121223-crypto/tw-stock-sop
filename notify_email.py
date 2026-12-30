@@ -1,7 +1,10 @@
 """
 每天排程執行一次，判讀「長期（週+日）」SOP結論，只要「跟上次不一樣」就
 寄一封 Email 通知，內容分成 📅長線留倉異動／🏦大戶持股動向 兩個區塊
-（都是「有變化才通知」）；另外台灣時間每週一會多附上📈合約負債上升中
+（都是「有變化才通知」）；另外會附上📍關鍵價位穿越（涵蓋整份清單，只要
+今天穿過關鍵均線或左側平台就列一行，純價位提示、不是買賣結論，見
+key_level_cross.py——有穿越事件就算沒有任何分類異動也會寄信）；台灣時間
+每週一會多附上📈合約負債上升中
 清單，這個不是「異動通知」，是刻意每週固定提醒目前哪些股票合約負債正在
 上升，讓使用者維持印象（見_is_monday_in_taiwan()、contract_liability.py）。
 
@@ -56,6 +59,7 @@ import pandas as pd
 
 import institutional_ranking as ir
 import intraday_archive as iar
+import key_level_cross as klc
 import sop_rule_conflicts as src_conflicts
 import jason_stock_mentions as jsm
 import youtube_stock_mentions as ytm
@@ -305,6 +309,8 @@ def _html_wrap(title: str, subtitle: str, body_html: str) -> str:
     📈合約負債依FinMind季報資料（僅台股個股/ETF），每週一固定列出目前
     「最新一季比上一季上升」的股票，同一批可能連續好幾週出現，用來維持
     印象，不是異動通知。
+    📍關鍵價位穿越只比較日K最後兩根已收完的K棒，涵蓋整份清單，是<b>價位提示</b>
+    不是買賣結論——它不參與任何計分、不影響上面的分類，以SOP結論為準。
   </p>
 </div>
 </body></html>"""
@@ -662,6 +668,56 @@ def _stop_loss_to_html(alerts: list) -> str:
     return cards
 
 
+# 📍關鍵價位穿越：純提示區塊（偵測在 key_level_cross.py）。刻意跟買賣判讀
+# 完全分開——它不參與計分、不改分類、不寫進 signal_log.csv／signal_changes.csv，
+# 區塊標題也直接註明「以SOP結論為準」，避免被當成另一套進出場訊號。
+KEY_LEVEL_SECTION_TITLE = "📍 關鍵價位穿越（價位提示，非買賣結論，以 SOP 結論為準）"
+KEY_LEVEL_STYLE = {
+    "跌破":       {"icon": "📉", "color": "#43a047", "bg": "#eaf6ec"},
+    "壓力過不去": {"icon": "🚧", "color": "#fb8c00", "bg": "#fff8e1"},
+    "站上":       {"icon": "📈", "color": "#e53935", "bg": "#fdecea"},
+}
+
+
+def _price_text(value: float) -> str:
+    """價位顯示：最多兩位小數，但至少留一位（55.0 不要變成看起來像張數的 55）。"""
+    text = f"{value:.2f}"
+    return text[:-1] if text.endswith("0") else text
+
+
+def _key_level_detail(row: dict) -> str:
+    """一檔一行，卡片標題後面那段文字（純文字版與HTML版共用）。"""
+    level = _price_text(row["level"])
+    close = _price_text(row["close"])
+    if row["kind"] == "壓力過不去":
+        return f"最高 {_price_text(row['high'])}，壓力 {level} 過不去，收 {close}"
+    note = f"（{row['note']}）" if row.get("note") else ""
+    nxt = (f"｜下一關 {_price_text(row['next_level'])}"
+           if row.get("next_level") is not None else "")
+    return f"收 {close}，{row['kind']}{row['level_name']} {level}{note}{nxt}"
+
+
+def _key_level_to_plain(rows: list) -> list:
+    lines = []
+    for r in rows:
+        style = KEY_LEVEL_STYLE[r["kind"]]
+        badge = _source_badge(r.get("source"))
+        lines.append(f"{style['icon']} {badge}{r['name']}（{r['code']}）"
+                      f"{_key_level_detail(r)}")
+    return lines
+
+
+def _key_level_to_html(rows: list) -> str:
+    cards = ""
+    for r in rows:
+        style = KEY_LEVEL_STYLE[r["kind"]]
+        badge = _source_badge(r.get("source"))
+        cards += _card_html(style["icon"], style["color"], style["bg"],
+                             f"{badge}{r['name']}（{r['code']}）",
+                             _key_level_detail(r))
+    return cards
+
+
 def _summarize_errors(errors: list) -> list:
     """
     把「Fugle 429 Rate limit」這種同一原因、常常一次影響一大串股票的錯誤，
@@ -737,7 +793,7 @@ def _narrative_summary_html(summary: str) -> str:
 def build_change_email(today: str, long_changes: list,
                         holding_changes: list, contract_liability_rising: list,
                         industry_group_alerts: list, stop_loss_alerts: list,
-                        errors: list, basis: str) -> tuple:
+                        errors: list, basis: str, key_level_rows: list = ()) -> tuple:
     errors = _summarize_errors(errors)
     summary = _build_narrative_summary(long_changes, holding_changes,
                                         contract_liability_rising)
@@ -748,6 +804,8 @@ def build_change_email(today: str, long_changes: list,
         plain_lines += ["", "🛑 停損提醒（個人持股成本，非SOP結論）：", ""] + _stop_loss_to_plain(stop_loss_alerts)
     if long_changes:
         plain_lines += ["", HORIZON_LABEL["長期"] + "異動：", ""] + _changes_to_plain(long_changes)
+    if key_level_rows:
+        plain_lines += ["", KEY_LEVEL_SECTION_TITLE + "：", ""] + _key_level_to_plain(key_level_rows)
     if holding_changes:
         plain_lines += ["", "🏦 大股東(>400張)持股動向：", ""] + _holding_changes_to_plain(holding_changes)
     if contract_liability_rising:
@@ -761,6 +819,7 @@ def build_change_email(today: str, long_changes: list,
     html_body = _narrative_summary_html(summary)
     html_body += _section_html("🛑 停損提醒（個人持股成本，非SOP結論）", _stop_loss_to_html(stop_loss_alerts))
     html_body += _section_html(HORIZON_LABEL["長期"] + "異動", _changes_to_html(long_changes))
+    html_body += _section_html(KEY_LEVEL_SECTION_TITLE, _key_level_to_html(key_level_rows))
     html_body += _section_html("🏦 大股東(>400張)持股動向", _holding_changes_to_html(holding_changes))
     html_body += _section_html("📈 合約負債上升中（每週一提醒）", _contract_liability_to_html(contract_liability_rising))
     html_body += _section_html("🔗 族群聯動提示", _industry_group_to_html(industry_group_alerts))
@@ -784,12 +843,13 @@ def _check_long(code: str, market: str, api_token: str, fugle_api_key: str):
     fugle_api_key為空字串、或market!="TW"時，full_check()會自動略過
     60分/5分，優雅退回只看週+日的舊行為。
     回傳 (分類, 收盤, 資料日期, 是否帶量突破確認, 均線加碼衝突, 是否試單,
-    錯誤訊息)——資料日期是日K
+    關鍵價位事件, 錯誤訊息)——資料日期是日K
     最後一根的實際交易日，用來讓 signal_log.csv 記錄真正的交易日而不是
     呼叫當下的系統日期（見 append_signal_log()）。「帶量突破確認」只要任一
     週期的三角收斂帶量突破事件成立就算True（見sop_decision.py Verdict.
     volume_breakout_confirmed），純粹讀取既有判讀結果附帶的旗標，不影響
-    分類本身。
+    分類本身。「關鍵價位事件」同樣只是附帶提示（見key_level_cross.py），
+    重用這裡已經抓回來的日K、不多打一次API，算不出來就是None。
     """
     try:
         # include_dataframes=True 只為了把 60分/5分 的K棒順手存檔（見
@@ -813,10 +873,16 @@ def _check_long(code: str, market: str, api_token: str, fugle_api_key: str):
         bucket = classify_final(result["最終建議"])
         # 日線是試單、但被週線或60分/5分否決時，最終分類不是買進，就不算試單
         trial = bucket == "買進" and bool(result.get("各週期明細", {}).get("日", {}).get("試單"))
+        # 關鍵價位提示自己 try 一次：它只是附帶提示，壞掉不可以把整檔的SOP
+        # 判讀一起拖下水（外層的 except 會讓這檔變成「抓不到資料」直接略過）。
+        try:
+            key_event = klc.detect(result.get("原始資料", {}).get("日"))
+        except Exception:  # noqa: BLE001
+            key_event = None
         return (bucket, result.get("收盤"),
-                result.get("資料日期"), breakout, conflicts, trial, None)
+                result.get("資料日期"), breakout, conflicts, trial, key_event, None)
     except Exception as exc:  # noqa: BLE001
-        return None, None, None, False, [], False, str(exc)
+        return None, None, None, False, [], False, None, str(exc)
 
 
 def _check_holding(code: str, market: str):
@@ -918,6 +984,7 @@ def main() -> None:
 
     new_state = {}
     long_changes, holding_changes = [], []
+    key_level_rows = []
     conflict_rows = []
     contract_liability_rising = []
     latest_closes: Dict[str, float] = {}
@@ -927,12 +994,13 @@ def main() -> None:
 
     def _check_one(name, code, market, source):
         (long_bucket, long_close, long_date, long_breakout, long_conflicts, long_trial,
-         long_err) = _check_long(code, market, api_token, fugle_api_key)
+         long_key_event, long_err) = _check_long(code, market, api_token, fugle_api_key)
         holding = _check_holding(code, market)
         contract_liability = _check_contract_liability(
             code, market, api_token, check_contract_liability_today)
         return (name, code, market, source, long_bucket, long_close, long_date, long_breakout,
-                long_conflicts, long_trial, long_err, holding, contract_liability)
+                long_conflicts, long_trial, long_key_event, long_err, holding,
+                contract_liability)
 
     watchlist = full_watchlist()
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
@@ -942,7 +1010,8 @@ def main() -> None:
         ]
         for future in concurrent.futures.as_completed(futures):
             (name, code, market, source, long_bucket, long_close, long_date, long_breakout,
-             long_conflicts, long_trial, long_err, holding, contract_liability) = future.result()
+             long_conflicts, long_trial, long_key_event, long_err, holding,
+             contract_liability) = future.result()
 
             if long_err is not None:
                 errors.append(f"{name}（{code}）長期：{long_err}")
@@ -967,6 +1036,16 @@ def main() -> None:
             log_rows.append({"name": name, "code": code, "market": market,
                               "horizon": "長期", "close": long_close, "signal": long_bucket,
                               "date": long_date})
+
+            # 📍關鍵價位穿越：涵蓋整份清單（不像長期異動只在分類改變時才列），
+            # 但「資料日期跟signal_log.csv上一筆相同」時不重複提示——休市日或
+            # 備援排程重跑會抓到同一根日K，同一個穿越事件不該每天再講一次。
+            # （_already_ran_today() 只擋得住「同一個日曆日」重跑，擋不住隔天
+            # 休市抓到同一根K棒。）
+            if long_key_event and str(long_date) != (last_logged.get((code, market))
+                                                      or ("", ""))[0]:
+                key_level_rows.append({"name": name, "code": code, "market": market,
+                                        "source": source, **long_key_event})
 
             for conflict in long_conflicts:
                 conflict_rows.append({**conflict, "code": code, "name": name,
@@ -1046,7 +1125,8 @@ def main() -> None:
     stop_loss_alerts = _stop_loss_alerts(_load_my_holdings(), latest_closes)
 
     if not long_changes and not holding_changes \
-            and not contract_liability_rising and not stop_loss_alerts:
+            and not contract_liability_rising and not stop_loss_alerts \
+            and not key_level_rows:
         print(f"{today}：無訊號變化，不寄信。")
         if errors:
             print("以下股票取得資料失敗：\n" + "\n".join(errors))
@@ -1057,9 +1137,10 @@ def main() -> None:
     long_changes.sort(key=lambda c: BUCKET_ORDER.get(c["new"], 9))
     holding_changes.sort(key=lambda c: 0 if c["direction"] == "上升" else 1)
     contract_liability_rising.sort(key=lambda c: c.get("pct_change") or 0, reverse=True)
+    key_level_rows.sort(key=klc.sort_key)
     plain, html = build_change_email(today, long_changes, holding_changes,
                                       contract_liability_rising, industry_group_alerts,
-                                      stop_loss_alerts, errors, basis)
+                                      stop_loss_alerts, errors, basis, key_level_rows)
     send_email(f"[但丁股票SOP] 訊號異動通知（{today}）", plain, html, gmail_address, gmail_app_password)
     # 2026-12-27：這裡原本是 print(plain)，等於把整封信印進 GitHub Actions
     # 的 run log——而 🛑停損提醒 區塊帶著 data/my_holdings.csv 來的均價、
@@ -1071,7 +1152,8 @@ def main() -> None:
           f"大戶異動{len(holding_changes)}筆、"
           f"合約負債{len(contract_liability_rising)}筆、"
           f"族群聯動{len(industry_group_alerts)}筆、"
-          f"停損提醒{len(stop_loss_alerts)}筆）。")
+          f"停損提醒{len(stop_loss_alerts)}筆、"
+          f"關鍵價位{len(key_level_rows)}筆）。")
 
 
 if __name__ == "__main__":
