@@ -83,7 +83,7 @@
 - 對照組（同一份判讀、關掉試單出場）重跑 45 組，除了開頭兩行套件警告，與
   `holdings_sweep_2026-12-27_momgate30.log` **逐字相同**。差異確實只來自試單出場。
 - 加權指數與回測交易日核對無缺口；961 天中大盤偏弱 206 天。抓不到資料會直接報錯。
-- 測試 850 passed（commit 600bf79）。
+- 測試 850 passed（commit 03a07cd）。
 
 ## 六、限制
 
@@ -162,7 +162,7 @@ MA35 的 15 組沒有試單部位，以下每一項都不變。
 ### 可信度檢查
 
 - 加入新開關後重跑「三條全開」45 組，與加入前的 log **逐字相同**，關著時行為不變。
-- 測試 861 passed（commit e0a587c）。
+- 測試 861 passed（commit fc7ac36）。
 
 原始輸出：[移掉今開](trial_exit_backtest_2026-12-30_noopen.log)、[5%](trial_exit_backtest_2026-12-30_small_control.log)、[5%＋三條全開](trial_exit_backtest_2026-12-30_small_all.log)、[5%＋移掉今開](trial_exit_backtest_2026-12-30_small_noopen.log)
 
