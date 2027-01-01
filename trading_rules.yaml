@@ -67,5 +67,19 @@ priority:
 
 live_trading_gate:
   min_trade_count: 30         # 放行實單門檻：已平倉交易筆數下限
-  max_drawdown_pct: 0.15      # 放行實單門檻：最大回撤上限（占帳戶淨值比例）
+  # 回撤門檻的模式（2027-01-01 使用者決定，預設改成相對0050）：
+  #   relative_0050  策略每日淨值最大回撤 ≤ 同期0050含息的每日淨值最大回撤
+  #   fixed          策略每日淨值最大回撤 ≤ 下面的 max_drawdown_pct
+  # 兩種模式下，0050資料缺漏一律是「無法判定」，不算通過。
+  drawdown_mode: "relative_0050"
+  max_drawdown_pct: 0.15      # 只有 drawdown_mode: fixed 時使用（占峰值比例）
+  # 0050 停牌、本來就沒有報價的交易日：沿用前一日價格，不算資料缺漏。
+  # 2025-06-11~17 是 1:4 分割換發停牌（06-10 收188.65，06-18 以分割後價格恢復
+  # 交易，見 TaiwanStockSplitPrice 的 2025-06-18 事件）。再有停牌要人工查證後加。
+  benchmark_suspension_dates:
+    - "2025-06-11"
+    - "2025-06-12"
+    - "2025-06-13"
+    - "2025-06-16"
+    - "2025-06-17"
   require_beat_benchmark: true  # 放行實單門檻：扣成本後報酬是否需優於0050

@@ -25,6 +25,7 @@ import streamlit as st
 from backtest.data_fetch import detect_price_gaps, fetch_total_return_daily
 from ledger_store import get_ledger_store, get_secret, require_pin
 from performance import (
+    TRADING_RULES,
     check_live_trading_gate,
     compare_to_benchmark,
     compute_realized_drawdown_pct,
@@ -185,7 +186,13 @@ def _render_account(account_id: str) -> None:
     start = min(t.entry_date for t in closed_all)
     end = max(t.exit_date for t in closed_all)
     fetch_start = start - timedelta(days=365 * years_back)
-    price_df = fetch_total_return_daily("0050", "TW", fetch_start.isoformat(), end.isoformat(), api_token)
+    # 回撤門檻要比的是整段每日淨值，可能早於第一筆進場、晚於最後一筆平倉
+    fetch_end = end
+    if equity_curve:
+        fetch_start = min(fetch_start, equity_curve[0][0])
+        fetch_end = max(end, equity_curve[-1][0])
+    price_df = fetch_total_return_daily("0050", "TW", fetch_start.isoformat(), fetch_end.isoformat(), api_token)
+    benchmark_prices = []
     if price_df.empty:
         st.warning("抓不到0050歷史價格，請確認FinMind Token設定正確。")
         comparison = {"portfolio_return": None, "benchmark_return": None}
@@ -219,25 +226,39 @@ def _render_account(account_id: str) -> None:
         portfolio_return=gate_comparison["portfolio_return"],
         benchmark_return=gate_comparison["benchmark_return"],
         equity_curve=equity_curve,
+        benchmark_prices=benchmark_prices,
     )
-    status_display = {"達標": "✅ 達標", "未達標": "❌ 未達標", "資料不足": "ℹ️ 資料不足"}
+    status_display = {"達標": "✅ 達標", "未達標": "❌ 未達標", "資料不足": "ℹ️ 資料不足",
+                      "無法判定": "⚠️ 無法判定（0050 對照資料缺漏或沒有每日淨值，不算通過）"}
     (st.success if gate.status == "達標" else st.info if gate.status == "資料不足" else st.warning)(
         status_display[gate.status]
+        + (f"：0050 缺 {len(gate.benchmark_missing_dates)} 天報價，"
+           + "、".join(str(d) for d in gate.benchmark_missing_dates[:10])
+           if gate.benchmark_missing_dates else "")
     )
-    col_g1, col_g2, col_g3 = st.columns(3)
+    gate_cfg = TRADING_RULES["live_trading_gate"]
+    drawdown_rule = ("不超過同期 0050 含息的最大回撤" if gate.drawdown_mode == "relative_0050"
+                     else f"≤{gate_cfg['max_drawdown_pct']:.0%}（占峰值）")
+    col_g1, col_g2, col_g4, col_g3 = st.columns(4)
     col_g1.metric(
         "扣成本後優於0050",
         "—" if gate.beats_benchmark is None else ("是" if gate.beats_benchmark else "否"),
     )
     col_g2.metric(
-        "最大回撤（每日淨值）",
+        "策略最大回撤（每日淨值）",
         "—" if gate.max_drawdown_pct is None else f"{gate.max_drawdown_pct:.1%}",
-        help="門檻：≤15%（占峰值）。用每日淨值曲線算，含未實現損益。"
+        help=f"門檻：{drawdown_rule}。用每日淨值曲線算，含未實現損益。"
              + ("" if gate.max_drawdown_pct is not None else
                  "目前顯示「—」是因為這個帳戶還沒有 daily_equity 每日淨值紀錄"
                  "（自動引擎還沒接）：沒有紀錄時不退回已實現口徑，那個口徑系統性低估，"
                  "會讓門檻看起來有在守、實際上守的是一個假的數字。")
              + f"　已實現口徑另列：{'—' if gate.realized_drawdown_pct is None else format(gate.realized_drawdown_pct, '.1%')}",
+    )
+    col_g4.metric(
+        "0050含息最大回撤（同期）",
+        "—" if gate.benchmark_drawdown_pct is None else f"{gate.benchmark_drawdown_pct:.1%}",
+        help="跟策略同一段日期、同一個每日淨值口徑。策略期間內 0050 缺任何一天報價"
+             "（已知停牌日除外）就顯示「—」，放行標準判為無法判定。",
     )
     col_g3.metric(
         "交易筆數（system單）",

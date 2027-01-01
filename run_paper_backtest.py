@@ -73,6 +73,8 @@
 用法：
     python3 run_paper_backtest.py --mode full_mtf
     python3 run_paper_backtest.py --mode long_only --start 2024-01-01 --stop-scenario all
+    python3 run_paper_backtest.py --mode long_only --universe liquidity --stop-scenario MA35 \\
+        --train 2023-01-01:2024-12-31 --test 2025-01-01:2026-12-24
 """
 
 import argparse
@@ -89,7 +91,6 @@ from multi_timeframe_check import evaluate_as_of, load_frames, timeframe_status
 from performance import (
     COSTS,
     Fill,
-    benchmark_equity_curve,
     exposure_matched_return,
     exposure_series,
     price_on_or_before,
@@ -102,7 +103,8 @@ from performance import (
     max_drawdown_from_equity,
 )
 from performance import TRADING_RULES
-from sop_decision import RULES, TRIAL_EXIT_KEYS, classify_final, trial_exit_triggers
+from sop_decision import (_RULES_PATH, RULES, TRIAL_EXIT_KEYS, classify_final,
+                          trial_exit_triggers)
 from stock_core import STOCK_NAME_MAP, unique_watchlist
 
 OUTPUT_DIR = Path(__file__).parent / "backtest" / "output" / "paper_backtest"
@@ -137,6 +139,11 @@ def _parse_args():
     p.add_argument("--universe-top-n", type=int, default=100)
     p.add_argument("--start", default=None, help="回測起日（預設：資料允許的最早一天）")
     p.add_argument("--end", default=None, help="回測迄日（預設：資料最後一天）")
+    p.add_argument("--train", default=None, metavar="起日:迄日",
+                    help="調參段。跟 --test 各自以初始資金重新開始、不承接部位；"
+                         "liquidity 股票池兩段都用同一份快照")
+    p.add_argument("--test", default=None, metavar="起日:迄日",
+                    help="驗證段。可以只給 --train 或只給 --test，不可跟 --start/--end 併用")
     p.add_argument("--stop-scenario", default="default",
                     help="default / all / MA5 / MA35 / MA120")
     p.add_argument("--slippage", default="0",
@@ -405,7 +412,7 @@ def _replay(dates, signals_for, price_lookup, account, initial_capital: float,
 def prepare_context(mode: str, api_token: str, start: str, end: str,
                      signal_price: str = "adjusted", measure_basis_diff: bool = False,
                      universe: str = "core", universe_top_n: int = 100,
-                     trial_exit: bool = False) -> dict:
+                     trial_exit: bool = False, universe_as_of: str = None) -> dict:
     """載入資料 ＋ 建好所有情境共用的東西，回傳一個可重複使用的 ctx。
 
     為什麼要分出來：訊號判讀跟 --stop-scenario / --slippage **完全無關**
@@ -417,8 +424,11 @@ def prepare_context(mode: str, api_token: str, start: str, end: str,
 
     ⚠️ 一個 ctx 綁定一組 (mode, universe, start, end, signal_price)。換任何
     一項都要重建，不要共用——那幾項會改變判讀本身。
+
+    universe_as_of：liquidity 快照的日期，不給就是 start。分段回測的驗證段
+    起日比較晚，但要沿用同一份快照，所以由呼叫端指定。
     """
-    watchlist = _build_watchlist(universe, universe_top_n, start)
+    watchlist = _build_watchlist(universe, universe_top_n, universe_as_of or start)
     if not watchlist:
         raise RuntimeError(f"股票池是空的（universe={universe}）——"
                             "流動性清單可能是因為起日不是交易日、或 TWSE API 當下不可用")
@@ -636,17 +646,11 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
             return None
         return last / first - 1
 
-    # 0050 自己的每日淨值回撤：放行門檻拿策略的回撤去對 15% 上限，卻從來沒有
-    # 量過對照標的的回撤有多少。用**同一個** max_drawdown_from_equity 口徑。
-    day_dates = [date.fromisoformat(d) for d in dates]
-    benchmark_dd = max_drawdown_from_equity(
-        benchmark_equity_curve(benchmark["total_return"], day_dates, initial_capital))
     comparison = {
         "window": window,
         "portfolio_return": portfolio_return,
         "benchmark_return": _benchmark_return(benchmark["total_return"]),
         "benchmark_return_price_only": _benchmark_return(benchmark["price_only"]),
-        "benchmark_drawdown_pct": benchmark_dd.pct,
         "avg_exposure": (sum(w for _, w in exposure) / len(exposure)) if exposure else None,
         "max_exposure": max((w for _, w in exposure), default=None),
         # 同投入比例的 0050：把「選股能力」與「錢沒投出去」分開（見那個函式）
@@ -659,7 +663,8 @@ def run(mode: str, api_token: str, start: str, end: str, stop_scenario, slippage
         benchmark_return=comparison["benchmark_return"],
         # 回撤門檻吃每日淨值（含未實現損益）。已實現口徑只在平倉那天才有點，
         # 抱著部位帳面虧多少完全看不到——那正是門檻最該看到的那一段。
-        equity_curve=equity_curve)
+        equity_curve=equity_curve,
+        benchmark_prices=benchmark["total_return"])
     return {
         "mode": mode, "stop_scenario": stop_scenario, "slippage_pct": slippage_pct,
         # 排序依據要記進結果，報告才分得出「動能排序那一組」是哪一組
@@ -850,9 +855,16 @@ def _momentum_20d(df_day_slice) -> float:
     return float(last) / float(base) - 1.0
 
 
+def _pct(value, spec: str = ".2%") -> str:
+    return "—" if value is None else format(value, spec)
+
+
 def _print_summary(r: dict) -> None:
     s, g = r["stats"], r["gate"]
     print("=" * 72)
+    if r.get("segment"):
+        name, start, end = r["segment"]
+        print(f"【{name}】{start} ~ {end}　規則檔 {_RULES_PATH.name}")
     print(f"模式 {r['mode']}　停損 {r['stop_scenario']}　滑價 {r['slippage_pct']:.3%}"
           f"　訊號價格 {'還原權息' if r['signal_price'] == 'adjusted' else '未還原'}"
           "（成交損益一律未還原）")
@@ -908,9 +920,6 @@ def _print_summary(r: dict) -> None:
         px_text = f"（純價格 {px:+.2%}）" if px is not None else ""
         print(f"同期間對照　策略 {pr:+.2%}　vs 0050含息 {br:+.2%}{px_text}"
               f"　（{cmp['window'][0]} ~ {cmp['window'][1]}，同一個視窗）")
-        bdd = cmp.get("benchmark_drawdown_pct")
-        if bdd is not None:
-            print(f"　　0050 含息的每日淨值回撤 {bdd:.2%}（跟策略同一個口徑）")
         avg_e, max_e = cmp.get("avg_exposure"), cmp.get("max_exposure")
         if avg_e is not None:
             print(f"　　投入比例　平均 {avg_e:.1%}　最高 {max_e:.1%}"
@@ -921,6 +930,13 @@ def _print_summary(r: dict) -> None:
             print(f"　　同投入比例的0050 {emr:+.2%}　→ 策略 {pr:+.2%}，{verdict}"
                   "（把「選股能力」與「錢沒投出去」分開）")
         benchmark_mark = "✓" if g.beats_benchmark else "✗"
+    print(f"回撤門檻　策略 {_pct(g.max_drawdown_pct)}　vs "
+          f"0050含息 {_pct(g.benchmark_drawdown_pct)}（同期、同為每日淨值口徑；"
+          + ("門檻＝不超過0050" if g.drawdown_mode == "relative_0050" else
+             f"門檻＝固定 {TRADING_RULES['live_trading_gate']['max_drawdown_pct']:.0%}") + "）")
+    if g.benchmark_missing_dates:
+        print(f"⚠️ 0050 缺 {len(g.benchmark_missing_dates)} 天報價，門檻無法判定："
+              + "、".join(str(d) for d in g.benchmark_missing_dates[:10]))
     print(f"放行門檻：{g.status}（筆數{'✓' if g.trade_count_ok else '✗'}　"
           f"回撤{'✓' if g.max_drawdown_ok else '✗'}　贏0050{benchmark_mark}）")
     print("  ⚠️ 0050 用含息報酬，而回測這邊的部位收不到股利（除權息現金還沒接進"
@@ -981,6 +997,44 @@ def _holdings_axis(raw) -> list:
     return values
 
 
+def _segments(args) -> list:
+    """--train/--test → [(區段名, 起日, 迄日)]，都沒給就是 []。"""
+    out = []
+    for name, flag, raw in (("調參段", "--train", args.train), ("驗證段", "--test", args.test)):
+        if raw is None:
+            continue
+        parts = raw.split(":")
+        try:
+            ok = len(parts) == 2 and all(
+                date.fromisoformat(p).isoformat() == p for p in parts) and parts[0] <= parts[1]
+        except ValueError:
+            ok = False
+        if not ok:
+            raise ValueError(f"{flag} 的格式是 起日:迄日（YYYY-MM-DD:YYYY-MM-DD），收到 {raw!r}")
+        out.append((name, parts[0], parts[1]))
+    if out and (args.start or args.end):
+        raise ValueError("--train/--test 不可跟 --start/--end 併用")
+    if len(out) == 2 and out[0][2] >= out[1][1]:
+        raise ValueError("驗證段必須在調參段結束之後才開始，兩段不可重疊")
+    return out
+
+
+def _segment_table(results) -> str:
+    """分段結果的 markdown 對照表，每個（區段×情境）一列。"""
+    lines = ["| 區段 | 停損 | 滑價 | 報酬 | 0050含息報酬 | 最大回撤 | 0050最大回撤 | 平均R | 勝率 "
+             "| 已平倉 | 平均投入比例 | 放行門檻 |", "|" + "---|" * 12]
+    for r in results:
+        s, g, c = r["stats"], r["gate"], r["comparison"]
+        lines.append("| " + " | ".join([
+            r["segment"][0], str(r["stop_scenario"]), f"{r['slippage_pct']:.1%}",
+            _pct(c["portfolio_return"], "+.2%"), _pct(c["benchmark_return"], "+.2%"),
+            _pct(g.max_drawdown_pct), _pct(g.benchmark_drawdown_pct),
+            "—" if s.avg_r_multiple is None else f"{s.avg_r_multiple:+.2f}",
+            f"{s.win_rate:.1%}", str(s.total_trades),
+            _pct(c["avg_exposure"], ".1%"), g.status]) + " |")
+    return "\n".join(lines)
+
+
 def _trial_exit_keys(raw) -> tuple:
     """--trial-exit 的值 → 要套用的條件鍵（依 TRIAL_EXIT_KEYS 的順序）。"""
     if raw is None:
@@ -1010,7 +1064,8 @@ def _output_tag(r: dict) -> str:
             + ("" if r.get("min_momentum_rank") is None
                else f"_mom{r['min_momentum_rank']}")
             + (f"_trialexit-{'-'.join(r['trial_exit'])}" if r.get("trial_exit") else "")
-            + ("" if r.get("trial_pct") is None else f"_trialpct{r['trial_pct']}"))
+            + ("" if r.get("trial_pct") is None else f"_trialpct{r['trial_pct']}")
+            + ("_{}_{}_{}".format(*r["segment"]) if r.get("segment") else ""))
 
 
 def _write_outputs(r: dict) -> None:
@@ -1026,6 +1081,66 @@ def _write_outputs(r: dict) -> None:
         OUTPUT_DIR / f"equity_{tag}.csv", index=False, encoding="utf-8")
 
 
+def _scenario_results(args, token: str, start: str, end: str, segment: tuple = None):
+    """跑完 args 指定的每一組情境，逐組 yield。"""
+    if args.stop_scenario == "all":
+        stop_scenarios = [sc for sc in STOP_SCENARIOS if sc is not None]
+    elif args.stop_scenario == "default":
+        stop_scenarios = [None]
+    else:
+        stop_scenarios = [args.stop_scenario]
+    slippages = [float(x) for x in args.slippage.split(",")]
+    holdings_axis = _holdings_axis(args.max_holdings)
+    trial_exit = _trial_exit_keys(args.trial_exit)
+
+    # 判讀只算一次，所有情境共用（見 prepare_context 的 docstring）
+    ctx = prepare_context(args.mode, token, start, end,
+                           signal_price=args.signal_price,
+                           measure_basis_diff=args.measure_price_basis_diff,
+                           universe=args.universe, universe_top_n=args.universe_top_n,
+                           trial_exit=bool(trial_exit),
+                           universe_as_of=DEFAULT_START if segment else None)
+    if segment and ctx["errors"]:
+        # 少幾檔就是換了股票池，兩段會對不起來
+        raise RuntimeError(f"{segment[0]}有 {len(ctx['errors'])} 檔載入失敗，不出結論："
+                           f"{ctx['errors']}")
+
+    for stop in stop_scenarios:
+        for slip in slippages:
+            for holdings in holdings_axis:
+                result = run(args.mode, token, start, end,
+                              stop if stop else None, slip, args.initial_capital,
+                              signal_price=args.signal_price,
+                              measure_basis_diff=args.measure_price_basis_diff,
+                              universe=args.universe,
+                              universe_top_n=args.universe_top_n, ctx=ctx,
+                              priority_sort_key=args.priority_sort_key,
+                              max_holdings_count=holdings,
+                              min_momentum_rank=args.min_momentum_rank,
+                              trial_exit=trial_exit,
+                              trial_pct=_trial_pct(args.trial_sizing))
+                result["stop_scenario"] = stop or "default"
+                result["segment"] = segment
+                yield result
+
+
+def run_segments(args, segments: list, token: str, on_result=lambda r: None) -> list:
+    """每段各自載入資料、各自以初始資金空手開始。資料只抓到該段迄日，
+    調參段從源頭就拿不到驗證段的資料（起日之前則多抓暖身）。"""
+    results = []
+    for segment in segments:
+        for result in _scenario_results(args, token, segment[1], segment[2], segment):
+            on_result(result)
+            results.append(result)
+    return results
+
+
+def _report(result: dict) -> None:
+    _print_summary(result)
+    _write_outputs(result)
+    print(flush=True)
+
+
 if __name__ == "__main__":
     args = _parse_args()
     token = args.token or os.environ.get("FINMIND_TOKEN", "")
@@ -1038,38 +1153,9 @@ if __name__ == "__main__":
         # 明確地下一次回測指令，不要讓它混在同一次執行裡發生。
         raise SystemExit(0)
 
-    if args.stop_scenario == "all":
-        stop_scenarios = [sc for sc in STOP_SCENARIOS if sc is not None]
-    elif args.stop_scenario == "default":
-        stop_scenarios = [None]
+    segments = _segments(args)
+    if segments:
+        print(_segment_table(run_segments(args, segments, token, on_result=_report)))
     else:
-        stop_scenarios = [args.stop_scenario]
-    slippages = [float(x) for x in args.slippage.split(",")]
-    holdings_axis = _holdings_axis(args.max_holdings)
-    trial_exit = _trial_exit_keys(args.trial_exit)
-
-    # 判讀只算一次，所有情境共用（見 prepare_context 的 docstring）
-    ctx = prepare_context(args.mode, token, args.start, args.end,
-                           signal_price=args.signal_price,
-                           measure_basis_diff=args.measure_price_basis_diff,
-                           universe=args.universe, universe_top_n=args.universe_top_n,
-                           trial_exit=bool(trial_exit))
-
-    for stop in stop_scenarios:
-        for slip in slippages:
-            for holdings in holdings_axis:
-                result = run(args.mode, token, args.start, args.end,
-                              stop if stop else None, slip, args.initial_capital,
-                              signal_price=args.signal_price,
-                              measure_basis_diff=args.measure_price_basis_diff,
-                              universe=args.universe,
-                              universe_top_n=args.universe_top_n, ctx=ctx,
-                              priority_sort_key=args.priority_sort_key,
-                              max_holdings_count=holdings,
-                              min_momentum_rank=args.min_momentum_rank,
-                              trial_exit=trial_exit,
-                              trial_pct=_trial_pct(args.trial_sizing))
-                result["stop_scenario"] = stop or "default"
-                _print_summary(result)
-                _write_outputs(result)
-                print()
+        for result in _scenario_results(args, token, args.start, args.end):
+            _report(result)

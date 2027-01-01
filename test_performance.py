@@ -31,6 +31,7 @@ def _gate_rules(min_trade_count=30, max_drawdown_pct=0.15, require_beat_benchmar
     return {
         "live_trading_gate": {
             "min_trade_count": min_trade_count,
+            "drawdown_mode": "fixed",
             "max_drawdown_pct": max_drawdown_pct,
             "require_beat_benchmark": require_beat_benchmark,
         }
@@ -41,6 +42,10 @@ def _gate_curve(drawdown_pct):
     """放行門檻的回撤改吃每日淨值曲線，這裡造一條「從100萬回落指定比例」的曲線。"""
     return [(date(2026, 1, 2), 1_000_000.0),
             (date(2026, 1, 3), 1_000_000.0 * (1 - drawdown_pct))]
+
+
+# 涵蓋上面那條曲線的0050報價（缺漏的情形在 test_live_gate_relative_drawdown.py）
+_GATE_BENCH = [(date(2026, 1, 2), 50.0), (date(2026, 1, 3), 50.0)]
 
 
 def _stats(total_trades=30, max_drawdown=100_000.0):
@@ -628,7 +633,7 @@ class TestComputeRealizedDrawdownPct(unittest.TestCase):
         direct_pct = compute_realized_drawdown_pct(stats, base_equity=1_000_000.0)
         gate = check_live_trading_gate(
             stats, base_equity=1_000_000.0, portfolio_return=0.12, benchmark_return=0.05,
-            equity_curve=_gate_curve(0.20), rules=_gate_rules(),
+            equity_curve=_gate_curve(0.20), benchmark_prices=_GATE_BENCH, rules=_gate_rules(),
         )
         self.assertEqual(direct_pct, gate.realized_drawdown_pct)
         self.assertAlmostEqual(gate.max_drawdown_pct, 0.20)
@@ -643,7 +648,7 @@ class TestCheckLiveTradingGate(unittest.TestCase):
         stats = _stats(total_trades=30, max_drawdown=100_000.0)
         result = check_live_trading_gate(
             stats, base_equity=1_000_000.0, portfolio_return=0.12, benchmark_return=0.05,
-            equity_curve=_gate_curve(0.10), rules=_gate_rules(),
+            equity_curve=_gate_curve(0.10), benchmark_prices=_GATE_BENCH, rules=_gate_rules(),
         )
         self.assertTrue(result.passed)
         self.assertEqual(result.status, "達標")
@@ -656,7 +661,7 @@ class TestCheckLiveTradingGate(unittest.TestCase):
         stats = _stats(total_trades=10, max_drawdown=100_000.0)
         result = check_live_trading_gate(
             stats, base_equity=1_000_000.0, portfolio_return=0.12, benchmark_return=0.05,
-            equity_curve=_gate_curve(0.10), rules=_gate_rules(),
+            equity_curve=_gate_curve(0.10), benchmark_prices=_GATE_BENCH, rules=_gate_rules(),
         )
         self.assertFalse(result.passed)
         self.assertEqual(result.status, "資料不足")
@@ -669,7 +674,7 @@ class TestCheckLiveTradingGate(unittest.TestCase):
         stats = _stats(total_trades=5, max_drawdown=200_000.0)
         result = check_live_trading_gate(
             stats, base_equity=1_000_000.0, portfolio_return=0.12, benchmark_return=0.05,
-            equity_curve=_gate_curve(0.20), rules=_gate_rules(),
+            equity_curve=_gate_curve(0.20), benchmark_prices=_GATE_BENCH, rules=_gate_rules(),
         )
         self.assertEqual(result.status, "資料不足")
 
@@ -677,7 +682,7 @@ class TestCheckLiveTradingGate(unittest.TestCase):
         stats = _stats(total_trades=30, max_drawdown=200_000.0)
         result = check_live_trading_gate(
             stats, base_equity=1_000_000.0, portfolio_return=0.12, benchmark_return=0.05,
-            equity_curve=_gate_curve(0.20), rules=_gate_rules(),  # 20% > 15%門檻
+            equity_curve=_gate_curve(0.20), benchmark_prices=_GATE_BENCH, rules=_gate_rules(),  # 20% > 15%門檻
         )
         self.assertFalse(result.passed)
         self.assertEqual(result.status, "未達標")
@@ -688,7 +693,7 @@ class TestCheckLiveTradingGate(unittest.TestCase):
         stats = _stats(total_trades=30, max_drawdown=100_000.0)
         result = check_live_trading_gate(
             stats, base_equity=1_000_000.0, portfolio_return=0.03, benchmark_return=0.05,
-            equity_curve=_gate_curve(0.10), rules=_gate_rules(),
+            equity_curve=_gate_curve(0.10), benchmark_prices=_GATE_BENCH, rules=_gate_rules(),
         )
         self.assertFalse(result.passed)
         self.assertFalse(result.beats_benchmark)
@@ -697,7 +702,7 @@ class TestCheckLiveTradingGate(unittest.TestCase):
         stats = _stats(total_trades=30, max_drawdown=100_000.0)
         result = check_live_trading_gate(
             stats, base_equity=1_000_000.0, portfolio_return=None, benchmark_return=None,
-            equity_curve=_gate_curve(0.10), rules=_gate_rules(),
+            equity_curve=_gate_curve(0.10), benchmark_prices=_GATE_BENCH, rules=_gate_rules(),
         )
         self.assertFalse(result.passed)
         self.assertIsNone(result.beats_benchmark)
@@ -706,7 +711,7 @@ class TestCheckLiveTradingGate(unittest.TestCase):
         stats = _stats(total_trades=30, max_drawdown=100_000.0)
         result = check_live_trading_gate(
             stats, base_equity=1_000_000.0, portfolio_return=0.03, benchmark_return=0.05,
-            equity_curve=_gate_curve(0.10), rules=_gate_rules(require_beat_benchmark=False),
+            equity_curve=_gate_curve(0.10), benchmark_prices=_GATE_BENCH, rules=_gate_rules(require_beat_benchmark=False),
         )
         self.assertTrue(result.passed)
         self.assertFalse(result.beats_benchmark)  # 數值仍然如實回報，只是不列入passed判斷
@@ -798,7 +803,7 @@ class TestGateUsesDailyEquity(unittest.TestCase):
         curve = [(date(2026, 1, 2), 1_000_000.0), (date(2026, 1, 3), 800_000.0)]
         result = check_live_trading_gate(
             stats, base_equity=1_000_000.0, portfolio_return=0.12, benchmark_return=0.05,
-            equity_curve=curve, rules=_gate_rules(),
+            equity_curve=curve, benchmark_prices=_GATE_BENCH, rules=_gate_rules(),
         )
 
         self.assertFalse(result.max_drawdown_ok)
@@ -811,7 +816,7 @@ class TestGateUsesDailyEquity(unittest.TestCase):
         curve = [(date(2026, 1, 2), 1_000_000.0), (date(2026, 1, 3), 800_000.0)]
         result = check_live_trading_gate(
             stats, base_equity=1_000_000.0, portfolio_return=0.12, benchmark_return=0.05,
-            equity_curve=curve, rules=_gate_rules(),
+            equity_curve=curve, benchmark_prices=_GATE_BENCH, rules=_gate_rules(),
         )
 
         self.assertAlmostEqual(result.max_drawdown_pct, 0.20)       # 每日淨值口徑
@@ -823,7 +828,7 @@ class TestGateUsesDailyEquity(unittest.TestCase):
         stats = _stats(total_trades=30, max_drawdown=0.0)
         result = check_live_trading_gate(
             stats, base_equity=1_000_000.0, portfolio_return=0.12, benchmark_return=0.05,
-            equity_curve=None, rules=_gate_rules(),
+            equity_curve=None, benchmark_prices=_GATE_BENCH, rules=_gate_rules(),
         )
 
         self.assertIsNone(result.max_drawdown_pct)

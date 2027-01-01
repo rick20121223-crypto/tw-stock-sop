@@ -17,7 +17,7 @@
 
 import dataclasses
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -622,13 +622,16 @@ def compute_daily_equity(account_id: str, initial_capital: float, cash: float,
 @dataclass
 class GateResult:
     passed: bool
-    status: str  # "達標"/"未達標"/"資料不足"——交易筆數未達下限時固定是"資料不足"，蓋過其他條件
+    status: str  # "達標"/"未達標"/"資料不足"/"無法判定"。優先序：0050資料缺漏＝"無法判定" > 筆數未達下限＝"資料不足" > 其他
     beats_benchmark: Optional[bool]  # None=還沒有足夠資料能比較
     max_drawdown_ok: bool
     max_drawdown_pct: Optional[float]  # 每日淨值口徑（占峰值）。None=沒有每日淨值曲線，算不出來
     trade_count_ok: bool
     realized_drawdown_pct: Optional[float] = None  # 已實現口徑÷初始資金，另列對照用，不是門檻依據
     forward_vs_backtest_note: str = "尚未串接"  # 占位欄位，前向結果與回測是否相近，之後再接
+    benchmark_drawdown_pct: Optional[float] = None  # 0050含息在策略同一段日期的每日淨值回撤。None=資料缺漏，算不出來
+    benchmark_missing_dates: List[date] = field(default_factory=list)  # 缺0050報價的策略淨值日（已知停牌日不算）
+    drawdown_mode: str = ""  # 這次判斷用的模式，見 DRAWDOWN_MODES
 
 
 def compute_realized_drawdown_pct(stats: PerformanceStats, base_equity: float) -> Optional[float]:
@@ -757,15 +760,50 @@ def exposure_matched_return(exposure: Sequence[Tuple[date, float]],
     return growth - 1
 
 
+DRAWDOWN_MODES = ("relative_0050", "fixed")
+
+
+def _as_date(d) -> date:
+    return date.fromisoformat(str(d)[:10])
+
+
+def _gate_benchmark_drawdown(equity_curve, benchmark_prices, suspension_dates):
+    """0050 在**策略淨值曲線的同一組日期**上的每日淨值回撤，回傳
+    (回撤比例或None, 缺報價的日期)。
+
+    日期由策略曲線決定，不由呼叫端另外給，兩邊的期間才不可能不同。缺任何
+    一天就回 None：benchmark_equity_curve() 會沿用前一日價格，缺的那幾天
+    若剛好是谷底，算出來的回撤就是錯的。只有設定檔列出的停牌日可以沿用。
+    """
+    days = [_as_date(d) for d, _ in equity_curve or []]
+    prices = {_as_date(d): float(p) for d, p in benchmark_prices or []
+              if p is not None and math.isfinite(p) and p > 0}
+    suspended = {_as_date(d) for d in suspension_dates}
+    missing = [d for d in days if d not in prices and d not in suspended]
+    if not days or missing:
+        return None, missing
+    curve = benchmark_equity_curve(sorted(prices.items()), days, 1.0)
+    if len(curve) != len(days):  # 第一天就停牌、之前也沒有報價可沿用
+        return None, days[:1]
+    return max_drawdown_from_equity(curve).pct, []
+
+
 def check_live_trading_gate(stats: PerformanceStats, base_equity: float,
                              portfolio_return: Optional[float],
                              benchmark_return: Optional[float],
                              equity_curve: Optional[Sequence[Tuple[date, float]]] = None,
+                             benchmark_prices: Optional[Sequence[Tuple[date, float]]] = None,
                              rules: Dict = TRADING_RULES) -> GateResult:
     """「放行實單標準」：扣成本後報酬優於0050、最大回撤不超過門檻、已平倉
-    交易筆數達到下限，三者同時成立才算放行。portfolio_return/benchmark_return
-    任一為None（還沒有足夠資料算出報酬率對照）時，視為「無法確認優於0050」，
-    `require_beat_benchmark`開著的話這條件就不算過（寧可保守，不猜）。
+    交易筆數達到下限，三者同時成立才算放行。
+
+    回撤門檻由 `live_trading_gate.drawdown_mode` 決定：`relative_0050`（預設）
+    ＝不超過同期0050含息的每日淨值回撤；`fixed`＝不超過 `max_drawdown_pct`。
+
+    `benchmark_prices`：0050含息的 (日期, 收盤價) 序列，涵蓋範圍可以比策略長，
+    回撤只取策略淨值曲線那段日期。0050缺漏（沒有序列、策略期間內缺任何一天、
+    或 benchmark_return 是None）時，不論哪個模式 status 一律是「無法判定」、
+    不算通過。
 
     `equity_curve`：**每日淨值**（現金＋持倉市值，含未實現損益）序列，回撤
     門檻用它算（占峰值）。不帶或是空的 → `max_drawdown_pct` 是 None、回撤
@@ -780,7 +818,15 @@ def check_live_trading_gate(stats: PerformanceStats, base_equity: float,
     trade_count_ok = stats.total_trades >= gate_cfg["min_trade_count"]
 
     max_drawdown_pct = max_drawdown_from_equity(equity_curve or []).pct
-    max_drawdown_ok = max_drawdown_pct is not None and max_drawdown_pct <= gate_cfg["max_drawdown_pct"]
+    mode = gate_cfg["drawdown_mode"]
+    if mode not in DRAWDOWN_MODES:
+        raise ValueError(f"live_trading_gate.drawdown_mode={mode!r}，只接受 {DRAWDOWN_MODES}")
+    benchmark_drawdown_pct, benchmark_missing = _gate_benchmark_drawdown(
+        equity_curve, benchmark_prices, gate_cfg.get("benchmark_suspension_dates") or [])
+    limit = benchmark_drawdown_pct if mode == "relative_0050" else gate_cfg["max_drawdown_pct"]
+    # 1e-12：兩邊由不同序列算出，數學上相等時浮點可能差最後一位
+    max_drawdown_ok = (max_drawdown_pct is not None and limit is not None
+                       and max_drawdown_pct <= limit + 1e-12)
 
     if portfolio_return is None or benchmark_return is None:
         beats_benchmark: Optional[bool] = None
@@ -790,8 +836,11 @@ def check_live_trading_gate(stats: PerformanceStats, base_equity: float,
     require_beat = gate_cfg.get("require_beat_benchmark", True)
     benchmark_ok = (beats_benchmark is True) if require_beat else True
 
-    passed = trade_count_ok and max_drawdown_ok and benchmark_ok
-    if not trade_count_ok:
+    undetermined = benchmark_drawdown_pct is None or benchmark_return is None
+    passed = trade_count_ok and max_drawdown_ok and benchmark_ok and not undetermined
+    if undetermined:
+        status = "無法判定"
+    elif not trade_count_ok:
         status = "資料不足"
     elif passed:
         status = "達標"
@@ -806,4 +855,7 @@ def check_live_trading_gate(stats: PerformanceStats, base_equity: float,
         max_drawdown_pct=max_drawdown_pct,
         trade_count_ok=trade_count_ok,
         realized_drawdown_pct=compute_realized_drawdown_pct(stats, base_equity),
+        benchmark_drawdown_pct=benchmark_drawdown_pct,
+        benchmark_missing_dates=benchmark_missing,
+        drawdown_mode=mode,
     )
